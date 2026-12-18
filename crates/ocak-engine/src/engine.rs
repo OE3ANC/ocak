@@ -1574,11 +1574,22 @@ impl NativeEngine {
             && req.logprobs.is_none()
             && (self.prompt_lookup || use_draft)
             && self.verify_cap > 0;
-        let lookup_cap = self.draft_cap.min(self.verify_cap);
+        let mut lookup_cap = self.draft_cap.min(self.verify_cap);
+        if !use_draft {
+            if let Some(cap) = std::env::var("OCAK_LOOKUP_DRAFTS").ok().and_then(|v| v.parse::<usize>().ok()) {
+                lookup_cap = lookup_cap.min(cap);
+            }
+        }
+        let profile_experts = std::env::var("OCAK_EXPERT_PROFILE").is_ok_and(|v| v == "1");
+        let mut next_snapshot = 0;
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
+            if profile_experts && gen_tokens.len() >= next_snapshot {
+                self.exec.profile_experts(gen_tokens.len());
+                next_snapshot += 128;
+            }
             // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
             let raw_logits = req.logprobs.map(|_| logits_buf.clone());
             let next_tok = if let Some(ft) = forced_tok.take() {
@@ -1674,7 +1685,12 @@ impl NativeEngine {
             // falls through (chain or verify unavailable): the 2-token path reuses it instead of
             // drafting the same pair again at the next slot.
             let mut pre_draft: Option<u32> = None;
-            let lookup_now = use_lookup && !use_mtp && {
+            let limit = if use_lookup && !use_draft {
+                lookup_cap.min(self.exec.lookup_limit())
+            } else {
+                lookup_cap
+            };
+            let lookup_now = use_lookup && limit > 0 && !use_mtp && {
                 if lk_cool > 0 {
                     lk_cool -= 1;
                     false
@@ -1686,7 +1702,7 @@ impl NativeEngine {
                 let t0 = Instant::now();
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
                 if lookup_now {
-                    let k = lookup_cap
+                    let k = limit
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
                     drafts = match self.draft.as_mut() {
@@ -2136,6 +2152,9 @@ impl NativeEngine {
         }
 
         let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        if profile_experts {
+            self.exec.profile_experts(gen_tokens.len());
+        }
         if prof_mtp {
             let gpu_ok = self.native_mtp || self.mtp.as_ref().map(|m| m.has_gpu()).unwrap_or(false);
             eprintln!(

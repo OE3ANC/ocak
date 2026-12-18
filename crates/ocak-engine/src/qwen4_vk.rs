@@ -2709,6 +2709,13 @@ fn short_tail(pb: usize, total: usize) -> bool {
     (2..32).contains(&(total % pb))
 }
 
+fn lookup_width(slots: Option<usize>, used: usize) -> usize {
+    match slots {
+        Some(n) if used > 0 => (n.min(crate::expert_cache::MAX_IDS) / used).saturating_sub(1),
+        _ => usize::MAX,
+    }
+}
+
 fn short_width(pb: usize, slots: Option<usize>, used: usize) -> usize {
     match slots {
         Some(n) if used > 0 && n >= used => pb.min(4).min(n.min(crate::expert_cache::MAX_IDS) / used),
@@ -2961,6 +2968,33 @@ impl Executor for Qwen4VkExec {
         self.mtp_warm_rows(hs, tokens, pos0)
     }
 
+    fn lookup_limit(&self) -> usize {
+        // Verification does not pump deferred transfers. Let regular decode finish
+        // installing the remaining layers before starting speculative batches.
+        if self.background.is_some() {
+            return 0;
+        }
+        let slots = self
+            .layers
+            .iter()
+            .filter_map(|l| l.exp.as_ref()?.cache.as_ref().map(|c| c.slots as usize))
+            .min();
+        lookup_width(slots, self.cpu.n_expert_used().1)
+    }
+
+    fn profile_experts(&self, generated: usize) {
+        for (il, l) in self.layers.iter().enumerate() {
+            let Some(e) = &l.exp else { continue };
+            let Some(c) = &e.cache else { continue };
+            let (hits, misses) = c.stats(&self.ctx, self.cpu.n_expert_used().0);
+            let bytes = e.g_slice + e.u_slice + e.d_slice;
+            eprintln!(
+                "[expert-profile] generated={generated} layer={il} slots={} hits={hits} misses={misses} bytes_per_miss={bytes}",
+                c.slots
+            );
+        }
+    }
+
     fn max_verify_drafts(&self) -> usize {
         3
     }
@@ -3178,6 +3212,15 @@ mod tests {
         for n in [2, 5, 23, 31, 522, 542, 1055] {
             assert!(short_tail(512, n));
         }
+    }
+
+    #[test]
+    fn lookup_includes_current_token_in_slot_budget() {
+        assert_eq!(lookup_width(Some(8), 8), 0);
+        assert_eq!(lookup_width(Some(21), 8), 1);
+        assert_eq!(lookup_width(Some(28), 8), 2);
+        assert_eq!(lookup_width(Some(64), 8), 3);
+        assert_eq!(lookup_width(None, 8), usize::MAX);
     }
 
     #[test]

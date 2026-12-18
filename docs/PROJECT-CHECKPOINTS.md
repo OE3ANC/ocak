@@ -286,3 +286,48 @@ Medians below use launch to first text, 127 gaps for the first 128 tokens and 25
 The first configuration used 14,400 MiB GTT and 21 slots per host layer. Its 38 and 46 uncached tokens produced batches of 33 and 41 before the final five tokens. At 32 or more, the loader fills all missing experts in the affected layers. This moved 20.8 GB into prefill, leaving little deferred routing to learn from. The resulting 140.5 MiB pack served about 70–75 MiB per run.
 
 The second configuration used `--compact`, 14,900 MiB GTT and 28 slots. Both questions left 29 tokens to process. The 516-expert file served 886–897 MiB including prefill. The two configurations differ in both prompt and placement. Only compare modes within each configuration. Background loading finished by step 254. Three of four compact pack runs beat 10 s, with a worst case of 10.016 s. No measured run sustained 32 tok/s. The small samples show no compelling advantage over the existing predictor. Leave packing off by default.
+
+### Cache-aware prompt lookup on Qwen4 Vulkan
+
+Enable `OCAK_PROMPT_LOOKUP=1` and keep `OCAK_DISABLE_MTP=1` for this experiment. Lookup proposes continuations from recent matching token sequences. Batched verification checks the proposals against the model. The batched kernels can differ numerically from single-token decode, so check the generated text.
+
+Ordinary single-token forwards pump the deferred expert loader. Verification bypasses that code. To preserve transfer progress, Qwen4 Vulkan waits for background loading to finish before enabling lookup. The executor limits the current token plus drafts to the number of routed IDs the smallest active cache can handle. With eight routed IDs per token and 28 slots the limit is two drafts. Four tokens would require 32 slots. Set `OCAK_LOOKUP_DRAFTS` to lower the limit. This setting does not change external draft models or MTP.
+
+Use `OCAK_MTP_PROFILE=1` for proposal counts. `OCAK_EXPERT_PROFILE=1` reads each cached layer's Vulkan hit and miss counters after prefill, around every 128 generated tokens and at the end. Use it in separate diagnostic runs because readbacks synchronize the GPU. Per-layer fill volume equals the miss count times the sum of the gate, up and down expert sizes. This estimates cache payload, excludes other traffic and includes work on rejected drafts. Hits include reuse within a batch. Direct accesses bypassing the cache are absent from these counters.
+
+To reproduce, use the four-step predictor settings with a 7,310 MiB VRAM expert budget, 14,900 MiB GTT expert budget and 512-token prefill blocks. Run `python3 ci/lookup_bench.py --server /path/to/ocakd --models /path/to/models --out /new/private/results`. It uses compact Rust and x86 translation tasks, one training request, eight alternating unprofiled cold restarts and four diagnostic processes. The launcher verifies zero resident bytes for the executable, shards and checkpoints before each measured run. The two benchmark questions deliberately have repetitive structure. They do not measure general coding quality.
+
+#### RX 6750 XT, Q4_K_XL, 65,536 tokens restored
+
+Each process generated 512 tokens from a 29-token uncached suffix using the same 2,565 predictor hints. The four lookup restarts in the 28-slot comparison took 8.42–8.79 s to first text. One control took 10.42 s. Medians use two runs per mode in opposite order. The first 128 tokens precede lookup. The sustained window uses 255 intervals between the last 256 streamed tokens.
+
+| Task | Lookup | First text s | First 128 tok/s | Sustained tok/s | Accepted / drafted |
+|---|---|---:|---:|---:|---:|
+| Rust rotation functions | Off | 9.28 | 9.39 | 27.97 | — |
+| Rust rotation functions | On | 8.73 | 9.30 | 31.49 | 264 / 318 |
+| x86 rotations to C | Off | 8.78 | 9.50 | 27.42 | — |
+| x86 rotations to C | On | 8.57 | 9.62 | 30.46 | 244 / 300 |
+
+Separate diagnostic processes gave the following results from the first snapshot at or after 256 generated tokens through completion. The last generated token needs no additional forward pass. Counters cover 28 cached layers and exclude 12 fully resident layers.
+
+| Task | Lookup | Hit rate | Cache fill MiB/output token |
+|---|---|---:|---:|
+| Rust | Off | 48.21% | 239.4 |
+| Rust | On | 50.20% | 253.4 |
+| x86 | Off | 46.48% | 247.8 |
+| x86 | On | 49.52% | 259.9 |
+
+With lookup, layer 3 had the highest hit rate (66.6% Rust, 69.6% x86) and layer 39 the lowest (34.4%, 31.9%). Extra verified positions increase total lookups even as hit rates rise. Measuring hit rates alone cannot predict the benefit of moving slots between layers.
+
+#### Selected launcher settings
+
+For 32 slots, set `OCAK_QWEN4_VRAM_EXPERTS_MB=7540`, `OCAK_QWEN4_GTT_EXPERTS_MB=14900` and `OCAK_LOOKUP_DRAFTS=2`. This leaves little headroom for desktop workloads. A three-draft probe at 32 slots reached 32.46 tok/s on Rust and 30.34 on x86. Sampled free VRAM reached a low of 221 MiB in that probe. Two drafts gave the better x86 result.
+
+The following medians use two fresh processes per task and mode. The 32-slot controls ran after the lookup measurements, so time drift may affect these differences. The 28-slot experiment above alternated mode order.
+
+| Task | First text with lookup s | First 128 with lookup tok/s | Sustained off | Sustained on | Accepted / drafted |
+|---|---:|---:|---:|---:|---:|
+| Rust | 8.90 | 9.46 | 29.46 | 32.16 | 270 / 328 |
+| x86 | 8.51 | 9.47 | 28.64 | 30.88 | 250 / 306 |
+
+All ten timed lookup restarts across the three configurations reached first text within 9.08 s. The separate 32-slot lookup profiles measured 53.54% Rust and 52.72% x86 hits, with estimated fills of 236.4 and 243.3 MiB per output token respectively in the final window. All measured and diagnostic answers matched the corresponding controls after stripping surrounding whitespace. Empty-project prefill, training, and profiling are excluded from restart timing. The 32 tok/s sustained target was achieved on Rust only. No first-window gain is expected while background transfers run.

@@ -67,7 +67,7 @@ def cold_files(args):
 def launch(args, trial, tasks, *, initial_only=False):
     env = dict(os.environ, OCAK_QWEN4_PROJECT_DIR=str(args.out.resolve() / 'cache'),
                OCAK_QWEN4_CHECKPOINT_MB='512', OCAK_QWEN4_TIMINGS='1',
-               OCAK_QWEN4_SHORT_PREFILL='1', OCAK_DISABLE_MTP='1', OCAK_PROMPT_LOOKUP='0')
+               OCAK_QWEN4_SHORT_PREFILL='1', OCAK_DISABLE_MTP='1', OCAK_PROMPT_LOOKUP=str(getattr(args, 'lookup', 0)))
     cmd = [str(args.server.resolve()), '--port', str(args.port), '--host', '127.0.0.1',
            '--models-dir', str(args.models.resolve()), '--max-ctx', str(args.tokens + 1024)]
     log = args.out / f'server-{trial}.log'

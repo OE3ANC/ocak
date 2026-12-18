@@ -242,6 +242,14 @@ pub trait Executor: Send {
     fn restore_recurrent(&mut self) -> Result<(), EngineError> {
         Ok(())
     }
+    /// Optional per-batch limit for prompt lookup, independent of external drafters.
+    fn lookup_limit(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Diagnostic snapshots only. No readback on the normal decode path.
+    fn profile_experts(&self, _generated: usize) {}
+
     /// Most drafted tokens a speculative verify can roll back exactly on this executor
     /// (0 = no rollback for this model, so speculation must not be used without an MTP head).
     fn max_verify_drafts(&self) -> usize {
