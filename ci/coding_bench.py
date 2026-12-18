@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import json
+import math
+import statistics
 from pathlib import Path
 import time
 import urllib.request
@@ -45,6 +47,24 @@ def cases(code, run):
                                      '\nEnd of excerpt.\nWhat is the decimal value of MAX_IDS?')], '47'
 
 
+def stream_metrics(marks, tokens):
+    """Rates use only intervals within the specified window, excluding startup."""
+    if len(marks) != tokens or tokens < 128:
+        return {}
+    first = marks[:128]
+    gaps = sorted((b - a) * 1000 for a, b in zip(first, first[1:]))
+    if first[-1] <= first[0] or marks[-1] <= marks[-128]:
+        return {}
+    result = dict(first_128_tps=127 / (first[-1] - first[0]),
+                  first_128_p95_ms=gaps[math.ceil(0.95 * len(gaps)) - 1],
+                  first_128_max_ms=gaps[-1],
+                  first_128_sd_ms=statistics.pstdev(gaps),
+                  last_128_tps=127 / (marks[-1] - marks[-128]))
+    if tokens >= 256:
+        result['last_256_tps'] = 255 / (marks[-1] - marks[-256])
+    return result
+
+
 def request(args, name, messages, expected, run, *, decode_tokens=0):
     payload = dict(model=args.model, messages=messages, temperature=0, max_tokens=decode_tokens or 16,
                    reasoning_effort='none', stream=True)
@@ -84,8 +104,7 @@ def request(args, name, messages, expected, run, *, decode_tokens=0):
         # when this numeric stream yielded exactly one event per generated token.
         correct = bool(text) and expected.startswith(text) and timings['predicted_n'] == decode_tokens
         extra['marks'] = marks
-        if len(marks) == decode_tokens and decode_tokens >= 128:
-            extra['last_128_tps'] = 127 / (marks[-1] - marks[-128])
+        extra.update(stream_metrics(marks, decode_tokens))
         expected = expected[:len(text)]
     print(json.dumps(dict(case=name, run=run, sha256=hashlib.sha256(data).hexdigest(),
                           ttft=first, seconds=time.monotonic()-start, answer=text.strip(),

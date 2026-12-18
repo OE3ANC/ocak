@@ -7,6 +7,7 @@ use rayon::prelude::*;
 #[cfg(unix)]
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 pub(super) struct Loader(rayon::ThreadPool);
 
@@ -253,6 +254,63 @@ impl Cursor {
     }
 }
 
+/// A soft budget for a single decode step, including foreground work. Never
+/// sleep to meet it. Measurements exclude user think time and prompt processing.
+struct Adaptive {
+    target_ms: f64,
+    foreground_ms: f64,
+    chunk_ms: f64,
+    window: usize,
+    skipped: usize,
+}
+
+impl Adaptive {
+    fn new(target_ms: u32) -> Option<Self> {
+        (target_ms > 0).then_some(Self {
+            target_ms: target_ms as f64,
+            foreground_ms: 0.,
+            chunk_ms: 5.,
+            window: 0,
+            skipped: 0,
+        })
+    }
+
+    fn begin(&mut self, foreground_ms: f64, cap: usize) {
+        // Damp the effect of variable routing and storage latency on read-ahead.
+        // Cut the queue promptly under load, then add at most one job per step.
+        let sample = foreground_ms.min(self.target_ms * 2.);
+        self.foreground_ms = if self.foreground_ms == 0. {
+            sample
+        } else {
+            0.75 * self.foreground_ms + 0.25 * sample
+        };
+        let slack = (self.target_ms - self.foreground_ms).max(0.);
+        let wanted = (slack / self.chunk_ms.max(4.)).ceil() as usize;
+        self.window = if foreground_ms >= self.target_ms {
+            self.window / 2
+        } else {
+            (self.window + 1).min(wanted.max(1)).min(cap + 2).min(WINDOW)
+        };
+    }
+
+    fn allow(&self, elapsed_ms: f64) -> bool {
+        // Make slow progress even on hardware that cannot meet the target.
+        self.skipped >= 7 || elapsed_ms + self.chunk_ms <= self.target_ms
+    }
+
+    fn observe(&mut self, ms: f64) {
+        self.chunk_ms = 0.75 * self.chunk_ms + 0.25 * ms.clamp(0.1, 32.);
+        self.skipped = 0;
+    }
+
+    fn finish(&mut self, chunks: usize) -> usize {
+        if chunks == 0 {
+            self.skipped = self.skipped.saturating_add(1);
+        }
+        self.window.max(usize::from(self.skipped >= 7))
+    }
+}
+
 pub(super) struct Background {
     pool: rayon::ThreadPool,
     tx: mpsc::Sender<std::io::Result<Chunk>>,
@@ -260,6 +318,7 @@ pub(super) struct Background {
     in_flight: usize,
     cursor: Cursor,
     per_step: usize,
+    adaptive: Option<Adaptive>,
     steps: usize,
     installed: u64,
 }
@@ -283,9 +342,17 @@ impl Background {
             in_flight: 0,
             cursor: Cursor::default(),
             per_step: mb.div_ceil(16),
+            adaptive: std::env::var("OCAK_QWEN4_TARGET_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .and_then(Adaptive::new),
             steps: 0,
             installed: 0,
         })
+    }
+
+    pub(super) fn adaptive(&self) -> bool {
+        self.adaptive.is_some()
     }
 
     pub(super) fn pump(
@@ -295,11 +362,21 @@ impl Background {
         g: &Arc<GgufFile>,
         weights: &[Layer],
         layers: &mut [GLayer],
+        started: Instant,
     ) -> Result<bool, EngineError> {
         self.steps += 1;
+        let elapsed = || started.elapsed().as_secs_f64() * 1000.;
+        let foreground = elapsed();
+        if let Some(policy) = &mut self.adaptive {
+            policy.begin(foreground, self.per_step);
+        }
+        let mut chunks = 0;
         // Never wait on storage. A failed speculative read leaves the existing
         // on-demand path responsible for this chunk.
         for _ in 0..self.per_step {
+            if self.adaptive.as_ref().is_some_and(|p| !p.allow(elapsed())) {
+                break;
+            }
             let Ok(result) = self.rx.try_recv() else { break };
             self.in_flight -= 1;
             let Ok(chunk) = result else { continue };
@@ -307,11 +384,17 @@ impl Background {
                 continue;
             };
             let f = &weights[chunk.layer].ffn;
+            let before = elapsed();
             self.installed += loader.fill(ctx, g, e, [&f.gate_exps, &f.up_exps, &f.down_exps], Source::Ready(&chunk))?;
+            chunks += 1;
+            if let Some(policy) = &mut self.adaptive {
+                policy.observe(elapsed() - before);
+            }
         }
         // Count queued, running and completed jobs together to bound resident
         // staging memory even if generation stops with the queue full.
-        while self.in_flight < WINDOW {
+        let window = self.adaptive.as_mut().map_or(WINDOW, |p| p.finish(chunks));
+        while self.in_flight < window {
             let Some((il, ids, n)) = self.cursor.next(layers) else { break };
             let f = &weights[il].ffn;
             let tensors = [&f.gate_exps, &f.up_exps, &f.down_exps].map(|m| m.info.clone());
@@ -325,7 +408,16 @@ impl Background {
             });
             self.in_flight += 1;
         }
-        if self.in_flight == 0 {
+        if self.adaptive.is_some() && std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
+            eprintln!(
+                "[q4-adapt] step={} foreground_ms={foreground:.2} transfer_ms={:.2} chunks={chunks} window={window}",
+                self.steps,
+                elapsed() - foreground
+            );
+        }
+        // A throttled step can intentionally leave the queue empty before
+        // all layers have been visited.
+        if self.in_flight == 0 && self.cursor.layer >= layers.len() {
             if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
                 let left: usize = layers
                     .iter()
@@ -347,6 +439,55 @@ impl Background {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn adaptive_window_recovers_gradually_and_backs_off() {
+        assert!(Adaptive::new(0).is_none());
+        let mut a = Adaptive::new(80).unwrap();
+        for n in 1..=16 {
+            a.begin(25., 6);
+            assert_eq!(a.finish(1), n.min(8));
+        }
+        a.begin(120., 6);
+        assert_eq!(a.finish(0), 4);
+        assert!(!a.allow(120.));
+        a.begin(110., 6);
+        assert_eq!(a.finish(0), 2);
+        a.begin(40., 6);
+        assert!(a.finish(1) <= 3);
+    }
+
+    #[test]
+    fn adaptive_install_checks_remaining_time_and_transfer_cost() {
+        let mut a = Adaptive::new(80).unwrap();
+        assert!(a.allow(75.));
+        assert!(!a.allow(76.));
+        a.observe(17.);
+        assert!(!a.allow(75.));
+        for _ in 0..12 {
+            a.observe(1.);
+        }
+        assert!(a.allow(78.));
+    }
+
+    #[test]
+    fn slow_decode_can_still_queue_and_consume_one_chunk() {
+        let mut a = Adaptive::new(60).unwrap();
+        for _ in 0..6 {
+            a.begin(100., 6);
+            assert!(!a.allow(100.));
+            assert_eq!(a.finish(0), 0);
+        }
+        a.begin(100., 6);
+        assert_eq!(a.finish(0), 1);
+        // No ready result yet. Keep the read slot on the next step too.
+        a.begin(100., 6);
+        assert_eq!(a.finish(0), 1);
+        assert!(a.allow(100.));
+        a.observe(4.);
+        assert!(!a.allow(104.));
+        assert_eq!(a.finish(1), 0);
+    }
 
     #[test]
     fn prefetch_respects_expert_ids_after_foreground_hits() {

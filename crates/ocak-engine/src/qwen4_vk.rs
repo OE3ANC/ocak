@@ -2354,6 +2354,15 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    fn pump_background(&mut self, started: std::time::Instant) -> Result<(), EngineError> {
+        if let (Some(bg), Some(loader)) = (&mut self.background, &self.deferred) {
+            if bg.pump(loader, &self.ctx, &self.gguf, self.cpu.weights().0, &mut self.layers, started)? {
+                self.background = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
     /// state of the last token are produced when `want_logits`.
     fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
@@ -2754,17 +2763,21 @@ impl Executor for Qwen4VkExec {
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        // Only single-token decoding drives prefetch. Never delay prompt restore
-        // or the first logits with bulk expert I/O.
-        if let (Some(bg), Some(loader)) = (&mut self.background, &self.deferred) {
-            if bg.pump(loader, &self.ctx, &self.gguf, self.cpu.weights().0, &mut self.layers)? {
-                self.background = None;
-            }
+        // Fixed mode submits before decode as before. Adaptive mode observes
+        // this token's actual foreground cost, including demand reads, first.
+        let started = std::time::Instant::now();
+        let adaptive = self.background.as_ref().is_some_and(deferred::Background::adaptive);
+        if !adaptive {
+            self.pump_background(started)?;
         }
         self.want_h = out.hidden && out.logits;
         let r = self.run(&[token], pos, out.logits);
         self.want_h = false;
-        r
+        r?;
+        if adaptive {
+            self.pump_background(started)?;
+        }
+        Ok(())
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {

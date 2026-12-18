@@ -152,3 +152,29 @@ The table shows medians of three independent cold process launches per mode on t
 All three 96 MiB trials installed 11.30 GiB via the background queue and reached zero missing slots at step 133. The initial 128 tokens were slower than lazy loading. The next 128 ran at 30.05 tokens/s. This strategy also reads more data for a 512-token request, about 26 GiB per process including readahead and overlapping reads. In one-off tuning runs, 48 MiB reached full coverage at step 251 and 192 MiB at step 72. At 192 MiB the P95 gap grew to 191 ms. The local launcher uses 96 MiB as a compromise. The source default is off.
 
 For the original short question with the exact extension hit, ten cold restarts reached first text in 4.32–5.48 s (median 5.13 s) and the two-token response completed in 4.92–6.09 s (median 5.72 s). The changed question used for the longer stream started answering in 8.56–9.05 s. The restart target refers to first visible text after process launch. It excludes the first build of the project checkpoint. Results apply to these prompts and this hardware, with no machine reboot or controller cache flush.
+
+### Adaptive expert transfers
+
+Set `OCAK_QWEN4_TARGET_MS` to a positive integer alongside lazy expert loading and a nonzero `OCAK_QWEN4_BACKGROUND_MB`. Leaving it unset or setting it to zero keeps the fixed schedule. Either mode uses the same foreground fallback and expert residency tracking.
+
+Adaptive mode runs the single-token forward pass first, including any required reads. It spends spare time installing ready chunks, checking elapsed time plus the estimated next installation cost before each chunk. The previous per-step transfer limit still applies. The read queue shrinks by half on an over-budget step and grows by at most one job per step as load falls. Foreground time and installation cost use exponential moving averages with a 25% weight on the latest sample. After seven steps without progress, one ready chunk may exceed the budget to keep the loader moving. The scheduler never sleeps. Required reads, an unexpectedly expensive installation and client overhead can all push a gap past the target. Set `OCAK_QWEN4_TIMINGS=1` to inspect foreground time, transfer time, chunks and the read window per step.
+
+For the comparison, use the same frozen fixture and 512-token command above with separate output directories and different target settings. The client records first-128 gap statistics when it receives one content event per token. P95 uses nearest rank and standard deviation uses all 127 gaps. The final 256-token rate measures the 255 intervals between tokens 257 and 512. Check the server's background completion step before interpreting this as fully loaded throughput.
+
+### Adaptive results on Q4_K_XL
+
+The local RX 6750 XT profile uses a 100 ms soft target, 96 MiB transfer cap and 7100 MiB VRAM expert budget. This gives 18 cache slots per host layer on this model, up from 16 at 7000 MiB. VRAM headroom is small on the 12 GB card. The 18-slot fixed control isolates the scheduler change. Both 18-slot modes use the same release executable, prompts and checkpoint. The prior build is commit `809913e`. All completed long trials produced the same 512 tokens with zero missing expert slots by the end.
+
+Medians of independent cold launches follow. Gap statistics cover just the first 128 tokens, so the P95 column differs from the full-stream P95 above. Rates are tokens per second. First text and completion times include process launch.
+
+| Mode | Runs | First text (s) | First 128 | P95 (ms) | Std. dev. (ms) | Gaps >125 ms | All 512 | Last 256 | Last 128 | Completion (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Prior build, 16 slots | 2 | 8.29 | 9.28 | 177.26 | 44.57 | 48.50 | 19.28 | 29.97 | 29.71 | 34.84 |
+| Fixed, 18 slots | 3 | 8.89 | 9.34 | 184.23 | 46.57 | 45.00 | 19.89 | 31.90 | 31.60 | 34.18 |
+| Adaptive, 18 slots | 3 | 8.65 | 9.65 | 150.07 | 32.88 | 13.00 | 18.04 | 32.07 | 31.65 | 38.00 |
+
+Adaptive loading finished at steps 210–218, compared with 133 for fixed. It reduced the frequency of long gaps at the cost of slower generation in the second 128 tokens (median 17.73 versus 32.11 tokens/s). Increasing the expert cache accounts for most of the sustained speed gain over the prior build. A single foreground step took 835 ms before any speculative work was queued, giving an 836 ms gap in the third adaptive trial. The median of per-run maxima also rose from 289 to 389 ms. Use fixed scheduling when completion time matters more than typical early pacing.
+
+One-off trials at 16 slots and 65, 80, 100, 110 and 125 ms finished loading at steps 422, 301, 226, 191 and 175 respectively. The two smallest budgets left loading work in the final 256 tokens. The 100 ms setting was chosen to leave the last 256 clear while favoring early pacing. This is a local tuning result on one numeric sequence. It does not imply a bound on response time for arbitrary code generation.
+
+At 18 slots with adaptive scheduling, the ten completed exact-prompt cold restarts reached first text in 4.41–6.73 s (median 5.21 s). One additional launch was interrupted by SIGTERM during startup and produced no timing. The three changed-question restarts took 8.59–9.63 s and sustained 32.06–32.18 tokens/s over their final 256 tokens. The benchmark verified zero resident bytes for both GGUF shards, both checkpoint files and the executable before every measured launch. All timings exclude initial checkpoint creation.
