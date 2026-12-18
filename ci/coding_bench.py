@@ -61,6 +61,12 @@ def stream_metrics(marks, tokens):
                   first_128_sd_ms=statistics.pstdev(gaps),
                   last_128_tps=127 / (marks[-1] - marks[-128]))
     if tokens >= 256:
+        # Include the 128 -> 129 transition when checking for a transfer spike.
+        late_gaps = sorted((b - a) * 1000 for a, b in zip(marks[127:255], marks[128:256]))
+        result['second_128_p95_ms'] = late_gaps[math.ceil(0.95 * len(late_gaps)) - 1]
+        result['second_128_max_ms'] = late_gaps[-1]
+        if marks[255] > marks[128]:
+            result['second_128_tps'] = 127 / (marks[255] - marks[128])
         result['last_256_tps'] = 255 / (marks[-1] - marks[-256])
     return result
 

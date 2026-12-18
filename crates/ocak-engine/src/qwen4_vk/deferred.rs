@@ -261,6 +261,7 @@ struct Adaptive {
     foreground_ms: f64,
     chunk_ms: f64,
     window: usize,
+    after_128: usize,
     skipped: usize,
 }
 
@@ -271,8 +272,24 @@ impl Adaptive {
             foreground_ms: 0.,
             chunk_ms: 5.,
             window: 0,
+            after_128: 0,
             skipped: 0,
         })
+    }
+
+    fn with_late_budget(mut self, mb: usize) -> Self {
+        self.after_128 = mb.div_ceil(CHUNK_BYTES >> 20).min(WINDOW);
+        self
+    }
+
+    fn step_cap(&self, step: usize, initial: usize) -> usize {
+        // Count decode steps across the lifetime of this load, excluding prefill.
+        // Raise only the ceiling. Keep the latency feedback and staging bound.
+        if step > 128 {
+            initial.max(self.after_128)
+        } else {
+            initial
+        }
     }
 
     fn begin(&mut self, foreground_ms: f64, cap: usize) {
@@ -345,7 +362,14 @@ impl Background {
             adaptive: std::env::var("OCAK_QWEN4_TARGET_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .and_then(Adaptive::new),
+                .and_then(Adaptive::new)
+                .map(|policy| {
+                    let mb = std::env::var("OCAK_QWEN4_AFTER_128_MB")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    policy.with_late_budget(mb)
+                }),
             steps: 0,
             installed: 0,
         })
@@ -367,13 +391,17 @@ impl Background {
         self.steps += 1;
         let elapsed = || started.elapsed().as_secs_f64() * 1000.;
         let foreground = elapsed();
-        if let Some(policy) = &mut self.adaptive {
-            policy.begin(foreground, self.per_step);
-        }
+        let cap = if let Some(policy) = &mut self.adaptive {
+            let cap = policy.step_cap(self.steps, self.per_step);
+            policy.begin(foreground, cap);
+            cap
+        } else {
+            self.per_step
+        };
         let mut chunks = 0;
         // Never wait on storage. A failed speculative read leaves the existing
         // on-demand path responsible for this chunk.
-        for _ in 0..self.per_step {
+        for _ in 0..cap {
             if self.adaptive.as_ref().is_some_and(|p| !p.allow(elapsed())) {
                 break;
             }
@@ -410,7 +438,7 @@ impl Background {
         }
         if self.adaptive.is_some() && std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
             eprintln!(
-                "[q4-adapt] step={} foreground_ms={foreground:.2} transfer_ms={:.2} chunks={chunks} window={window}",
+                "[q4-adapt] step={} foreground_ms={foreground:.2} transfer_ms={:.2} chunks={chunks} window={window} cap={cap}",
                 self.steps,
                 elapsed() - foreground
             );
@@ -439,6 +467,35 @@ impl Background {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn late_budget_starts_on_step_129_and_is_bounded() {
+        let policy = Adaptive::new(100).unwrap().with_late_budget(192);
+        assert_eq!(policy.step_cap(1, 6), 6);
+        assert_eq!(policy.step_cap(128, 6), 6);
+        assert_eq!(policy.step_cap(129, 6), 12);
+        for (mb, expected) in [(0, 6), (64, 6), (97, 7), (128, 8), (usize::MAX, WINDOW)] {
+            let policy = Adaptive::new(100).unwrap().with_late_budget(mb);
+            assert_eq!(policy.step_cap(500, 6), expected);
+        }
+    }
+
+    #[test]
+    fn late_budget_preserves_feedback_and_backs_off() {
+        let mut policy = Adaptive::new(100).unwrap().with_late_budget(192);
+        for step in 120..=128 {
+            policy.begin(35., policy.step_cap(step, 6));
+            policy.finish(1);
+        }
+        assert_eq!(policy.window, 8);
+        for step in 129..=132 {
+            policy.begin(35., policy.step_cap(step, 6));
+            assert_eq!(policy.finish(1), 8 + (step - 128));
+        }
+        policy.begin(120., policy.step_cap(133, 6));
+        assert!(!policy.allow(120.));
+        assert_eq!(policy.finish(0), WINDOW / 2);
+    }
 
     #[test]
     fn adaptive_window_recovers_gradually_and_backs_off() {

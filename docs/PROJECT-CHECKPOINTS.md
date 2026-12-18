@@ -178,3 +178,41 @@ Adaptive loading finished at steps 210–218, compared with 133 for fixed. It re
 One-off trials at 16 slots and 65, 80, 100, 110 and 125 ms finished loading at steps 422, 301, 226, 191 and 175 respectively. The two smallest budgets left loading work in the final 256 tokens. The 100 ms setting was chosen to leave the last 256 clear while favoring early pacing. This is a local tuning result on one numeric sequence. It does not imply a bound on response time for arbitrary code generation.
 
 At 18 slots with adaptive scheduling, the ten completed exact-prompt cold restarts reached first text in 4.41–6.73 s (median 5.21 s). One additional launch was interrupted by SIGTERM during startup and produced no timing. The three changed-question restarts took 8.59–9.63 s and sustained 32.06–32.18 tokens/s over their final 256 tokens. The benchmark verified zero resident bytes for both GGUF shards, both checkpoint files and the executable before every measured launch. All timings exclude initial checkpoint creation.
+
+### Raising the transfer limit after 128 decode steps
+
+For a project with deferred experts, run the adaptive profile above with the following overrides.
+
+```sh
+export OCAK_QWEN4_VRAM_EXPERTS_MB=7100
+export OCAK_QWEN4_BACKGROUND_MB=96 OCAK_QWEN4_TARGET_MS=100
+export OCAK_QWEN4_AFTER_128_MB=192
+```
+
+This changes the installation ceiling from six to twelve 16 MiB jobs starting at single-token decode step 129. The counter belongs to the background load, so a subsequent request on the same executor continues the count. Prefill and checkpoint restore do not increment it. The adaptive controller retains its estimates, the 100 ms soft budget and the twelve-job staging limit. It can still install fewer chunks or none at all. The read window grows by at most one job per step. The setting is ignored in fixed mode. Values round up to a whole job and are capped at twelve jobs. An unset, zero or smaller limit keeps the original schedule.
+
+For comparison, repeat the cold 512-token benchmark with `OCAK_QWEN4_AFTER_128_MB=0`. Use `OCAK_QWEN4_TIMINGS=1` to see the active cap and actual chunks at each step. The client's second-window gap statistics include the transition from token 128 to 129. Its second-window rate uses the 127 intervals within tokens 129–256 to match the first-window convention.
+
+#### Q4_K_XL results on the RX 6750 XT
+
+Four alternating pairs used the same release binary, 18-slot configuration, 64K checkpoint and 512-token numeric continuation. Both schedules began with the same 96 MiB cap. Before each launch the client verified zero resident bytes for the executable, two model shards and two checkpoint files. All outputs were identical and all loads finished with zero missing experts. The table gives medians.
+
+| Measure | Current adaptive | 192 MiB after step 128 |
+|---|---:|---:|
+| Launch to first text (s) | 8.49 | 8.36 |
+| First 128 (tokens/s) | 10.01 | 9.97 |
+| First 128 P95 gap (ms) | 131.4 | 136.2 |
+| Gap from token 128 to 129 (ms) | 99.6 | 92.5 |
+| P95 gap for tokens 129–256 (ms) | 95.9 | 98.6 |
+| Time from token 128 to 256 (s) | 7.08 | 6.94 |
+| Loading completion step | 210.5 | 185.5 |
+| Engine time after step 128 through loading completion (s) | 5.62 | 4.72 |
+| Final 256 (tokens/s) | 32.12 | 32.12 |
+| Final 128 (tokens/s) | 31.68 | 31.67 |
+| Launch to completion (s) | 36.25 | 36.09 |
+
+Engine time sums the foreground and transfer timers from step 129 through the final background step. This excludes sampling and streaming. The higher limit front-loaded more work. It took 1.84 s of this interval to process ready chunks and schedule reads, up from 1.71 s. In exchange, full coverage arrived earlier in every pair. Median completion improved by 0.16 s, with two pairs faster and two slower. The repeated trials support earlier expert availability but do not establish a reliable end-to-end speedup. The higher limit remains opt-in.
+
+All four accelerated long trials reached first text in 8.26–8.96 s and decoded the final 256 tokens at 32.11–32.18 tokens/s. Shorter windows can dip below 32.
+
+The five completed short exact-prompt restarts with the higher limit reached first text in 4.33–6.39 s (median 4.71 s). One additional launch received SIGTERM before first text and was replaced. These short requests end before the higher limit applies.
