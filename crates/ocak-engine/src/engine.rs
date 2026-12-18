@@ -3,6 +3,7 @@ use crate::cpu_exec::CpuExec;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 #[cfg(feature = "hip")]
 use crate::hip_exec::HipExec;
+use crate::linear_checkpoints::Checkpoints;
 use crate::sampler::{Sampler, SamplerParams};
 use crate::stop::StopFilter;
 #[cfg(feature = "vulkan")]
@@ -248,6 +249,7 @@ pub struct NativeEngine {
     /// Inkling: the conv-history state right after the last prompt's prefill (tokens, blob), valid while the
     /// generation after it stayed short enough not to wrap the sliding-window KV ring.
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
+    checkpoints: Checkpoints,
     /// Rollbacks done by `rollback_verify` (a generation that stopped right after a verify); read by tests.
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
@@ -691,6 +693,7 @@ impl NativeEngine {
             swa,
             swa_solo: None,
             linear_snap: None,
+            checkpoints: Checkpoints::from_env(),
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
@@ -1000,6 +1003,7 @@ impl NativeEngine {
         self.rec.clear();
         self.linear_cached.clear();
         self.linear_snap = None;
+        self.checkpoints.clear();
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
         self.kv_cache_loaded = false;
         self.kv_file = None;
@@ -1027,6 +1031,7 @@ impl NativeEngine {
     fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
         self.linear_cached.clear();
         self.linear_snap = None;
+        self.checkpoints.clear();
         let lease = match &mut self.swa {
             Some((_, leases)) => Some(leases.acquire().ok_or(EngineError::SlotsBusy)?),
             None => None,
@@ -1293,6 +1298,7 @@ impl NativeEngine {
             }
             self.linear_cached.clear();
             self.linear_snap = None;
+            self.checkpoints.clear();
         }
         let mut mtp_pos = 0usize;
         if has_images {
@@ -1328,10 +1334,13 @@ impl NativeEngine {
             let mut rows_ok = collect_mtp;
             let mut seg_start = cache_n;
             let mut bounds = snap_points.clone();
-            // Linear-state models without recurrent snapshots (Qwen4) keep one state per request, taken just before
-            // the final assistant turn: the next chat turn re-renders that turn, but not the text before it.
+            // Keep the assistant boundary and optionally a nearby document checkpoint.
             let linear_snap_at = self.linear_snap_point(&tokens, cache_n, has_images);
+            let anchor = linear_snap_at
+                .filter(|_| self.checkpoints.enabled())
+                .and_then(|k| Checkpoints::anchor(k, cache_n));
             if let Some(k) = linear_snap_at {
+                bounds.extend(anchor);
                 bounds.push(k);
                 bounds.sort_unstable();
                 bounds.dedup();
@@ -1376,8 +1385,9 @@ impl NativeEngine {
                     if snap_points.contains(&seg_end) {
                         self.store_snapshot(&tokens, seg_end);
                     }
-                    if linear_snap_at == Some(seg_end) {
+                    if linear_snap_at == Some(seg_end) || anchor == Some(seg_end) {
                         match self.exec.export_linear_state() {
+                            Ok(Some(blob)) if self.checkpoints.enabled() => self.checkpoints.insert(&tokens[..seg_end], blob),
                             Ok(b) => mid_snap = b.map(|b| (tokens[..seg_end].to_vec(), b)),
                             Err(e) => {
                                 self.pager.release(&pages);
@@ -3597,6 +3607,20 @@ impl NativeEngine {
             let snap = self.linear_snap.take();
             let limit = tokens.len().saturating_sub(1);
             let lcp = cached.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
+            if self.cfg.arch == "qwen4exp" && self.checkpoints.enabled() {
+                let checkpoint = self.checkpoints.select(tokens);
+                if lcp > 0 && lcp == cached.len() {
+                    return Ok((lcp, Vec::new()));
+                }
+                if let Some((n, blob)) = checkpoint {
+                    if self.exec.import_linear_state(blob)? {
+                        return Ok((n, Vec::new()));
+                    }
+                }
+                self.checkpoints.clear();
+                self.exec.reset_recurrent()?;
+                return Ok((0, Vec::new()));
+            }
             if matches!(self.cfg.arch.as_str(), "inkling2_loop" | "qwen4exp") && !(lcp > 0 && lcp == cached.len()) {
                 // The next chat turn re-renders the previous reply, so it rarely extends the whole previous
                 // sequence; it does extend the previous prompt, whose end-of-prefill state was kept.
