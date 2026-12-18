@@ -2529,6 +2529,8 @@ impl Executor for Qwen4VkExec {
             }
             return Ok(());
         }
+        let trace = std::env::var_os("OCAK_QWEN4_TIMINGS").is_some();
+        let start = std::time::Instant::now();
         let mut at = 0;
         while at < tokens.len() {
             let end = (at + self.pb).min(tokens.len());
@@ -2538,6 +2540,14 @@ impl Executor for Qwen4VkExec {
             self.want_h = false;
             r?;
             at = end;
+        }
+        if trace {
+            eprintln!(
+                "[q4-ms] forward pos={pos0} tokens={} width={} ms={:.3}",
+                tokens.len(),
+                self.pb,
+                start.elapsed().as_secs_f64() * 1000.
+            );
         }
         Ok(())
     }

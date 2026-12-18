@@ -1386,7 +1386,12 @@ impl NativeEngine {
                         self.store_snapshot(&tokens, seg_end);
                     }
                     if linear_snap_at == Some(seg_end) || anchor == Some(seg_end) {
-                        match self.exec.export_linear_state() {
+                        let started = Instant::now();
+                        let result = self.exec.export_linear_state();
+                        if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
+                            eprintln!("[q4-ms] save pos={seg_end} ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
+                        }
+                        match result {
                             Ok(Some(blob)) if self.checkpoints.enabled() => self.checkpoints.insert(&tokens[..seg_end], blob),
                             Ok(b) => mid_snap = b.map(|b| (tokens[..seg_end].to_vec(), b)),
                             Err(e) => {
@@ -3613,7 +3618,16 @@ impl NativeEngine {
                     return Ok((lcp, Vec::new()));
                 }
                 if let Some((n, blob)) = checkpoint {
-                    if self.exec.import_linear_state(blob)? {
+                    let started = Instant::now();
+                    let restored = self.exec.import_linear_state(blob)?;
+                    if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
+                        eprintln!(
+                            "[q4-ms] restore pos={n} bytes={} ms={:.3}",
+                            blob.len(),
+                            started.elapsed().as_secs_f64() * 1000.
+                        );
+                    }
+                    if restored {
                         return Ok((n, Vec::new()));
                     }
                 }

@@ -75,6 +75,44 @@ def request(args, name, messages, expected, run):
     print(json.dumps(dict(case=name, run=run, sha256=hashlib.sha256(data).hexdigest(),
                           ttft=first, seconds=time.monotonic()-start, answer=text.strip(),
                           expected=expected, correct=text.strip()==expected, **timings)), flush=True)
+    return timings['prompt_n']
+
+
+def count(args, text):
+    payload = dict(model=args.model, messages=[dict(role='user', content=text)], max_tokens=16)
+    req = urllib.request.Request(f'http://127.0.0.1:{args.port}/v1/messages/count_tokens',
+                                 json.dumps(payload).encode(), {'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=60) as response:
+        return json.load(response)['input_tokens']
+
+
+def ladder(args):
+    # Grow a shared Rust prefix. Use the server tokenizer and check the rendered length too.
+    source = fixture(13000) + '\n' + '\n'.join(
+        (ROOT / 'crates' / f).read_text() for f in (
+            'ocak-vk/src/context.rs', 'ocak-engine/src/qwen4_exec.rs',
+            'ocak-engine/src/nemochonk_exec.rs', 'ocak-engine/src/nemochonk_vk.rs',
+            'ocak-engine/src/cpu_exec.rs'))
+    for k in args.ladder:
+        target = k * 1024
+        lo, hi = 0, len(source)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            n = count(args, source[:mid])
+            if n < target - 50:
+                lo = mid + 1
+            else:
+                hi = mid
+        group = list(cases(source[:lo], 1))
+        # Keep the document intact across levels. Run the destructive early edit last.
+        for name, messages, expected in group[:-1]:
+            repeats = args.rounds if name == 'branch' else 1
+            for i in range(repeats):
+                label = name if i == 0 else f'{name}_{i+1}'
+                n = request(args, label, messages, expected, k)
+                if not target - 96 <= n <= target + 160:
+                    raise RuntimeError(f'{k}K request has {n} tokens; check context limit and source length')
+    request(args, *list(cases(source[:13000], 1))[-1], -1)
 
 
 if __name__ == '__main__':
@@ -83,9 +121,17 @@ if __name__ == '__main__':
     parser.add_argument('--model', default='Qwen4-35B-A3B-UD-Q4_K_XL')
     parser.add_argument('--chars', type=int, default=13000)
     parser.add_argument('--rounds', type=int, default=3)
+    parser.add_argument('--ladder', type=int, nargs='+', help='progressive context sizes in Ki tokens, e.g. 4 16 32 64')
     args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error('--rounds must be positive')
+    if args.ladder and (args.ladder != sorted(set(args.ladder)) or args.ladder[0] < 2):
+        parser.error('--ladder must contain increasing, distinct sizes of at least 2 Ki tokens')
     code = fixture(args.chars)
     request(args, 'warmup', [dict(role='user', content='Reply with the number 1 only.')], '1', 0)
+    if args.ladder:
+        ladder(args)
+        raise SystemExit(0)
     for run in range(1, args.rounds+1):
         for case in cases(code, run):
             request(args, *case, run)

@@ -48,4 +48,12 @@ if __name__ == '__main__':
     parser.add_argument('original')
     parser.add_argument('patched')
     args = parser.parse_args()
-    compare(load(args.original), load(args.patched))
+    a, b = load(args.original), load(args.patched)
+    if (-1, 'early_edit') in a:
+        if a.keys() != b.keys():
+            raise SystemExit('unmatched ladder requests')
+        for level in dict.fromkeys(k[0] for k in a):
+            print(f'\n### {level}K' if level > 0 else '\n### Early edit control')
+            compare(*({k: r for k, r in rows.items() if k[0] == level} for rows in (a, b)))
+    else:
+        compare(a, b)
