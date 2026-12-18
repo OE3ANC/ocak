@@ -294,11 +294,12 @@ fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, Engin
 }
 
 /// Uploads a stacked expert tensor to VRAM (`gtt == false`) or into host-visible GTT memory.
-fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool) -> Result<GMat, EngineError> {
+fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool, stream: bool) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
     let raw = g.tensor_data(&m.info);
     let buf = if gtt {
-        ctx.create_gtt_buffer_from_slice(raw).map_err(be)?
+        ctx.create_gtt_buffer_with(raw, stream.then(|| g.tensor_file(&m.info)))
+            .map_err(be)?
     } else {
         let b = ctx.create_device_buffer(raw.len() as u64).map_err(be)?;
         ctx.upload(&b, 0, raw).map_err(be)?;
@@ -421,14 +422,21 @@ enum Place {
 
 /// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
 /// optional VRAM cache otherwise.
-fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_total: usize) -> Result<Option<GExp>, EngineError> {
+fn build_exp(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    w: [&Mat; 3],
+    pl: Place,
+    n_exp_total: usize,
+    stream: bool,
+) -> Result<Option<GExp>, EngineError> {
     if pl == Place::Cpu {
         return Ok(None);
     }
     let gtt = pl != Place::Resident;
-    let gate = upload_experts(ctx, g, w[0], gtt)?;
-    let up = upload_experts(ctx, g, w[1], gtt)?;
-    let down = upload_experts(ctx, g, w[2], gtt)?;
+    let gate = upload_experts(ctx, g, w[0], gtt, stream)?;
+    let up = upload_experts(ctx, g, w[1], gtt, stream)?;
+    let down = upload_experts(ctx, g, w[2], gtt, stream)?;
     let (g_slice, u_slice, d_slice) = (
         gate.m as u64 * gate.row_bytes,
         up.m as u64 * up.row_bytes,
@@ -569,8 +577,17 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
 
 impl Qwen4VkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
+        let profile = std::env::var_os("OCAK_QWEN4_TIMINGS").is_some();
+        let start = std::time::Instant::now();
+        let mark = |stage: &str| {
+            if profile {
+                eprintln!("[q4-load] {stage} elapsed_ms={:.2}", start.elapsed().as_secs_f64() * 1000.);
+            }
+        };
         let ctx = VkContext::new().map_err(be)?;
+        mark("vulkan");
         let cpu = Qwen4Exec::new(Arc::clone(&g), max_ctx)?;
+        mark("cpu");
         let (n, hc, n_head, n_kv, hd, _n_rot) = cpu.dims();
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
         let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
@@ -703,125 +720,220 @@ impl Qwen4VkExec {
             eprintln!("ocak: qwen4exp KV capacity {cap} of {max_ctx} tokens (grows on demand)");
         }
         let (mut vram_used, mut gtt_used) = (0u64, 0u64);
-        let (mut n_vram, mut n_gtt, mut n_cpu, mut n_cached) = (0usize, 0usize, 0usize, 0usize);
+        let (mut n_vram, mut n_gtt, mut n_cpu) = (0usize, 0usize, 0usize);
         // Staging must fit the largest host-resident layer (mixed-quant GGUFs differ per layer).
         let mut stage_max = [0u64; 3];
-        for (il, l) in layers_w.iter().enumerate() {
-            if l.ple.is_some() {
-                ple_layer = Some(il);
-            }
-            let mixer = match &l.mixer {
-                Mixer::Linear {
-                    qkvz,
-                    conv1d,
-                    dt_bias,
-                    a,
-                    beta_alpha,
-                    norm,
-                    out,
-                } => {
-                    let conv_ch = 2 * kh * sd + vh * sd;
-                    GMixer::Linear {
-                        qkvz: upload_mat(&ctx, &g, qkvz)?,
-                        ba: upload_mat(&ctx, &g, beta_alpha)?,
-                        out: upload_mat(&ctx, &g, out)?,
-                        conv_w: upload_f32(&ctx, conv1d)?,
-                        dt_bias: upload_f32(&ctx, dt_bias)?,
-                        a: upload_f32(&ctx, a)?,
-                        norm: upload_f32(&ctx, norm)?,
-                        conv_state: zeros(&ctx, conv_ch * (k_conv - 1))?,
-                        ssm_state: zeros(&ctx, vh * sd * sd)?,
-                    }
+        let mut host_time = std::time::Duration::ZERO;
+        let mut wait_time = std::time::Duration::ZERO;
+        let mut device_time = std::time::Duration::ZERO;
+        let workers = std::env::var("OCAK_QWEN4_LOAD_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(8);
+        let parallel = workers > 0 && n_host > 0;
+        // Keep a bounded subset in the page cache when the machine has headroom.
+        let mut keep = env_mb("OCAK_QWEN4_LOAD_KEEP_MB").unwrap_or(0);
+        #[cfg(unix)]
+        let mut project = None;
+
+        mark("plan");
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let jobs: Vec<_> = place
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                if !matches!(p, Place::Host(_)) {
+                    return None;
                 }
-                Mixer::Full {
-                    q,
-                    k,
-                    v,
-                    q_norm,
-                    k_norm,
-                    o,
-                    idx,
-                } => GMixer::Full {
-                    q: upload_mat(&ctx, &g, q)?,
-                    k: upload_mat(&ctx, &g, k)?,
-                    v: upload_mat(&ctx, &g, v)?,
-                    o: upload_mat(&ctx, &g, o)?,
-                    q_norm: upload_f32(&ctx, q_norm)?,
-                    k_norm: upload_f32(&ctx, k_norm)?,
-                    kv: ctx.create_device_buffer(((n_pages * page_words) as u64 * 4).max(16)).map_err(be)?,
-                    idx: match idx {
-                        Some(w) => Some(GIdx {
-                            q_proj: upload_mat(&ctx, &g, &w.q_proj)?,
-                            k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
-                            q_norm: upload_f32(&ctx, &w.q_norm)?,
-                            k_norm: upload_f32(&ctx, &w.k_norm)?,
-                            raw: zeros_idx_raw(&ctx, (cap + pb) * idx_dim)?,
-                            pooled: zeros(&ctx, (cap / idx_kpool.max(1) + 8) * idx_dim)?,
-                        }),
-                        None => None,
+                let stream = pi.lbytes[i] > keep;
+                if !stream {
+                    keep -= pi.lbytes[i];
+                }
+                Some((i, stream))
+            })
+            .collect();
+        let mut load_layers = |layers: &mut Vec<GLayer>| -> Result<(), EngineError> {
+            for (il, l) in layers_w.iter().enumerate() {
+                if l.ple.is_some() {
+                    ple_layer = Some(il);
+                }
+                let mixer = match &l.mixer {
+                    Mixer::Linear {
+                        qkvz,
+                        conv1d,
+                        dt_bias,
+                        a,
+                        beta_alpha,
+                        norm,
+                        out,
+                    } => {
+                        let conv_ch = 2 * kh * sd + vh * sd;
+                        GMixer::Linear {
+                            qkvz: upload_mat(&ctx, &g, qkvz)?,
+                            ba: upload_mat(&ctx, &g, beta_alpha)?,
+                            out: upload_mat(&ctx, &g, out)?,
+                            conv_w: upload_f32(&ctx, conv1d)?,
+                            dt_bias: upload_f32(&ctx, dt_bias)?,
+                            a: upload_f32(&ctx, a)?,
+                            norm: upload_f32(&ctx, norm)?,
+                            conv_state: zeros(&ctx, conv_ch * (k_conv - 1))?,
+                            ssm_state: zeros(&ctx, vh * sd * sd)?,
+                        }
+                    }
+                    Mixer::Full {
+                        q,
+                        k,
+                        v,
+                        q_norm,
+                        k_norm,
+                        o,
+                        idx,
+                    } => GMixer::Full {
+                        q: upload_mat(&ctx, &g, q)?,
+                        k: upload_mat(&ctx, &g, k)?,
+                        v: upload_mat(&ctx, &g, v)?,
+                        o: upload_mat(&ctx, &g, o)?,
+                        q_norm: upload_f32(&ctx, q_norm)?,
+                        k_norm: upload_f32(&ctx, k_norm)?,
+                        kv: ctx.create_device_buffer(((n_pages * page_words) as u64 * 4).max(16)).map_err(be)?,
+                        idx: match idx {
+                            Some(w) => Some(GIdx {
+                                q_proj: upload_mat(&ctx, &g, &w.q_proj)?,
+                                k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
+                                q_norm: upload_f32(&ctx, &w.q_norm)?,
+                                k_norm: upload_f32(&ctx, &w.k_norm)?,
+                                raw: zeros_idx_raw(&ctx, (cap + pb) * idx_dim)?,
+                                pooled: zeros(&ctx, (cap / idx_kpool.max(1) + 8) * idx_dim)?,
+                            }),
+                            None => None,
+                        },
                     },
-                },
-            };
-            let f = &l.ffn;
-            let sg = {
-                let buf = upload_f32(&ctx, &f.gate_sh_inp)?;
-                GMat {
-                    buf,
-                    ty: WType::F32,
-                    k: f.gate_sh_inp.len() as u32,
-                    m: 1,
-                    row_bytes: f.gate_sh_inp.len() as u64 * 4,
-                }
-            };
-            let bytes = f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes;
-            let exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total)?;
-            match &exp {
-                None => n_cpu += 1,
-                Some(e) if e.in_gtt => {
-                    gtt_used += bytes;
-                    n_gtt += 1;
-                    n_cached += usize::from(e.cache.is_some());
-                    for (m, t) in stage_max.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
-                        *m = (*m).max(t.info.n_bytes);
+                };
+                let f = &l.ffn;
+                let sg = {
+                    let buf = upload_f32(&ctx, &f.gate_sh_inp)?;
+                    GMat {
+                        buf,
+                        ty: WType::F32,
+                        k: f.gate_sh_inp.len() as u32,
+                        m: 1,
+                        row_bytes: f.gate_sh_inp.len() as u64 * 4,
+                    }
+                };
+                let bytes = f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes;
+                let exp_start = std::time::Instant::now();
+                let exp = if parallel && matches!(place[il], Place::Host(_)) {
+                    None
+                } else {
+                    build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total, false)?
+                };
+                match place[il] {
+                    Place::Cpu => n_cpu += 1,
+                    Place::Host(_) => {
+                        if !parallel {
+                            host_time += exp_start.elapsed();
+                        }
+                        gtt_used += bytes;
+                        n_gtt += 1;
+                        for (m, t) in stage_max.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                            *m = (*m).max(t.info.n_bytes);
+                        }
+                    }
+                    Place::Resident => {
+                        device_time += exp_start.elapsed();
+                        vram_used += bytes;
+                        n_vram += 1;
                     }
                 }
-                Some(_) => {
-                    vram_used += bytes;
-                    n_vram += 1;
+                let ple = match &l.ple {
+                    Some(p) => Some(GPle {
+                        key: upload_mat(&ctx, &g, &p.key)?,
+                        value: upload_mat(&ctx, &g, &p.value)?,
+                        norm_key: upload_f32(&ctx, &p.norm_key)?,
+                        norm_query: upload_f32(&ctx, &p.norm_query)?,
+                        norm_conv: upload_f32(&ctx, &p.norm_conv)?,
+                        conv: upload_f32(&ctx, &p.conv)?,
+                    }),
+                    None => None,
+                };
+                layers.push(GLayer {
+                    ple,
+                    exp,
+                    hc_attn: upload_hc(&ctx, &g, &l.hc_attn)?,
+                    hc_ffn: upload_hc(&ctx, &g, &l.hc_ffn)?,
+                    mixer,
+                    router: upload_mat(&ctx, &g, &f.router)?,
+                    gate_sh: upload_mat(&ctx, &g, &f.gate_sh)?,
+                    up_sh: upload_mat(&ctx, &g, &f.up_sh)?,
+                    down_sh: upload_mat(&ctx, &g, &f.down_sh)?,
+                    sg,
+                });
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| -> Result<(), EngineError> {
+            #[cfg(unix)]
+            let snapshot = scope.spawn(|| {
+                let mut p = project::Project::configured(&g.path)?;
+                if parallel {
+                    p.prepare();
+                }
+                Some(p)
+            });
+            let load_host = || -> Result<Vec<(usize, Option<GExp>)>, EngineError> {
+                let mut out = Vec::new();
+                while let Some(&(il, stream)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let f = &layers_w[il].ffn;
+                    out.push((
+                        il,
+                        build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total, stream)?,
+                    ));
+                }
+                Ok(out)
+            };
+            let pool: Vec<_> = (0..workers.min(jobs.len())).map(|_| scope.spawn(load_host)).collect();
+
+            load_layers(&mut layers)?;
+            mark("main_done");
+            let wait = std::time::Instant::now();
+            for handle in pool {
+                for (i, exp) in handle
+                    .join()
+                    .map_err(|_| EngineError::Backend("host expert loader panicked".into()))??
+                {
+                    layers[i].exp = exp;
                 }
             }
-            let ple = match &l.ple {
-                Some(p) => Some(GPle {
-                    key: upload_mat(&ctx, &g, &p.key)?,
-                    value: upload_mat(&ctx, &g, &p.value)?,
-                    norm_key: upload_f32(&ctx, &p.norm_key)?,
-                    norm_query: upload_f32(&ctx, &p.norm_query)?,
-                    norm_conv: upload_f32(&ctx, &p.norm_conv)?,
-                    conv: upload_f32(&ctx, &p.conv)?,
-                }),
-                None => None,
-            };
-            layers.push(GLayer {
-                ple,
-                exp,
-                hc_attn: upload_hc(&ctx, &g, &l.hc_attn)?,
-                hc_ffn: upload_hc(&ctx, &g, &l.hc_ffn)?,
-                mixer,
-                router: upload_mat(&ctx, &g, &f.router)?,
-                gate_sh: upload_mat(&ctx, &g, &f.gate_sh)?,
-                up_sh: upload_mat(&ctx, &g, &f.up_sh)?,
-                down_sh: upload_mat(&ctx, &g, &f.down_sh)?,
-                sg,
-            });
-        }
+            if parallel {
+                wait_time = wait.elapsed();
+            }
+            #[cfg(unix)]
+            {
+                project = snapshot
+                    .join()
+                    .map_err(|_| EngineError::Backend("project loader panicked".into()))?;
+            }
+            Ok(())
+        })?;
+        let n_cached = layers.iter().filter(|l| l.exp.as_ref().is_some_and(|e| e.cache.is_some())).count();
         eprintln!(
             "ocak: qwen4exp experts: {n_vram} layers in VRAM ({} MiB), {n_gtt} in host memory ({} MiB, {n_cached} with a VRAM cache of {} experts), {n_cpu} on the CPU",
             vram_used >> 20,
             gtt_used >> 20,
             cached_plan.unwrap_or(0)
         );
+        mark("layers");
+        if profile {
+            eprintln!(
+                "[q4-load] host_blocked_ms={:.2} device_expert_ms={:.2}",
+                (host_time + wait_time).as_secs_f64() * 1000.,
+                device_time.as_secs_f64() * 1000.
+            );
+        }
         let head = upload_hc(&ctx, &g, head_w)?;
         let output = upload_mat(&ctx, &g, output_w)?;
+        mark("head");
         let n_vocab = output.m as usize;
         let z = |n: usize| zeros(&ctx, n);
         let pt: Vec<u32> = (0..n_pages as u32).collect();
@@ -936,6 +1048,7 @@ impl Qwen4VkExec {
             )),
             Err(_) => None,
         };
+        mark("scratch");
         let mut ex = Self {
             cpu,
             ctx,
@@ -950,7 +1063,7 @@ impl Qwen4VkExec {
             cap_base: cap,
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             #[cfg(unix)]
-            project: project::Project::configured(&g.path),
+            project,
             gguf: Arc::clone(&g),
             gs: GrowState {
                 budget: budget_for,
@@ -985,6 +1098,7 @@ impl Qwen4VkExec {
                 Err(e) => eprintln!("ocak: qwen4exp MTP head not usable: {e}"),
             }
         }
+        mark("ready");
         Ok(ex)
     }
 
@@ -1211,7 +1325,7 @@ impl Qwen4VkExec {
                     }
                 }
             } else if eff != Place::Cpu {
-                self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total)?;
+                self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total, false)?;
             }
             self.gs.place[il] = eff;
         }
@@ -1286,9 +1400,9 @@ impl Qwen4VkExec {
         // The MTP block runs one token at a time, so its experts never take the grouped path that copies a layer
         // into the staging buffers: their size does not matter here.
         let f = &l.ffn;
-        let gate = upload_experts(&ctx, mg, &f.gate_exps, true)?;
-        let up = upload_experts(&ctx, mg, &f.up_exps, true)?;
-        let down = upload_experts(&ctx, mg, &f.down_exps, true)?;
+        let gate = upload_experts(&ctx, mg, &f.gate_exps, true, false)?;
+        let up = upload_experts(&ctx, mg, &f.up_exps, true, false)?;
+        let down = upload_experts(&ctx, mg, &f.down_exps, true, false)?;
         let (g_slice, u_slice, d_slice) = (
             gate.m as u64 * gate.row_bytes,
             up.m as u64 * up.row_bytes,

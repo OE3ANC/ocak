@@ -1378,6 +1378,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "half",
+ "libc",
  "ocak-cpu",
  "ocak-gguf",
  "thiserror",

@@ -19,6 +19,7 @@ const CHUNK: usize = 16 << 20;
 pub(super) struct Project {
     file: PathBuf,
     key: [u8; 32],
+    prepared: Option<([u8; HEADER], Vec<u8>)>,
 }
 
 fn private_dir(dir: &Path) -> io::Result<()> {
@@ -69,6 +70,7 @@ impl Project {
         Ok(Self {
             file: dir.join("project.q4"),
             key: h.finalize().into(),
+            prepared: None,
         })
     }
 
@@ -101,7 +103,7 @@ impl Project {
         result
     }
 
-    fn load(&self, tokens: &[u32], size: impl FnOnce(usize) -> Option<usize>) -> io::Result<Option<(usize, Vec<u8>)>> {
+    fn header(&self) -> io::Result<Option<(File, u64, [u8; HEADER])>> {
         let mut f = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -117,6 +119,31 @@ impl Project {
         }
         let mut hdr = [0u8; HEADER];
         f.read_exact(&mut hdr)?;
+        Ok(Some((f, m.len(), hdr)))
+    }
+
+    // Speculate only on a private, matching snapshot. The request must still match
+    // the current header (including checksum), exact prefix and computed layout.
+    pub(super) fn prepare(&mut self) {
+        let start = Instant::now();
+        let Ok(Some((mut f, len, hdr))) = self.header() else { return };
+        if &hdr[..8] != MAGIC || hdr[16..48] != self.key || len > 1 << 30 {
+            return;
+        }
+        let Ok(mut data) = allocate(len as usize - HEADER) else { return };
+        if f.read_exact(&mut data).is_ok() && checksum(&data) == hdr[80..] {
+            self.prepared = Some((hdr, data));
+            if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
+                eprintln!("[q4-load] checkpoint_read_verify_ms={:.2}", start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+    }
+
+    fn load(&mut self, tokens: &[u32], size: impl FnOnce(usize) -> Option<usize>) -> io::Result<Option<(usize, Vec<u8>)>> {
+        let prepared = self.prepared.take();
+        let Some((mut f, file_len, hdr)) = self.header()? else {
+            return Ok(None);
+        };
         let n = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
         if &hdr[..8] != MAGIC
             || hdr[16..48] != self.key
@@ -128,8 +155,13 @@ impl Project {
             return Ok(None);
         }
         let Some(len) = size(n) else { return Ok(None) };
-        if m.len() != HEADER as u64 + len as u64 {
+        if file_len != HEADER as u64 + len as u64 {
             return Err(io::Error::other("wrong checkpoint length"));
+        }
+        if let Some((original, data)) = prepared {
+            if original == hdr && data.len() == len {
+                return Ok(Some((n, data)));
+            }
         }
         let mut data = allocate(len)?;
         f.read_exact(&mut data)?;
@@ -220,12 +252,13 @@ impl Qwen4VkExec {
     }
 
     pub(super) fn read_project(&mut self, tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
-        let Some(project) = &self.project else { return Ok(None) };
+        let Some(mut project) = self.project.take() else { return Ok(None) };
         let start = Instant::now();
         let result = project.load(tokens, |n| {
             let (linear, bufs) = self.layout(n)?;
             Some(linear + bufs.iter().map(|(_, n)| *n).sum::<usize>())
         });
+        self.project = Some(project);
         let (n, mut body) = match result {
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(None),
@@ -290,6 +323,7 @@ mod tests {
             Project {
                 file: self.0.join("project.q4"),
                 key: [42; 32],
+                prepared: None,
             }
         }
     }
@@ -311,15 +345,18 @@ mod tests {
     #[test]
     fn project_requires_exact_prefix_and_fresh_logits() {
         let dir = Scratch::new("match");
-        let p = dir.project();
+        let mut p = dir.project();
         let mut ids = vec![7; MIN + 1];
         assert!(p.load(&ids, |_| None).unwrap().is_none());
         p.store(&ids[..MIN], b"old").unwrap();
+        p.prepare();
+        assert!(p.prepared.is_some());
         p.store(&ids[..MIN], b"new").unwrap();
         ids[MIN] = 99;
         assert_eq!(p.load(&ids, |_| Some(3)).unwrap(), Some((MIN, b"new".to_vec())));
         assert!(p.load(&ids[..MIN], |_| panic!()).unwrap().is_none());
         ids[1] = 0;
+        p.prepare();
         assert!(p.load(&ids, |_| panic!()).unwrap().is_none());
         assert_eq!(p.file.metadata().unwrap().mode() & 0o077, 0);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
@@ -328,13 +365,15 @@ mod tests {
     #[test]
     fn detects_corruption_truncation_and_wrong_layout() {
         let dir = Scratch::new("bad");
-        let p = dir.project();
+        let mut p = dir.project();
         let ids = vec![9; MIN + 1];
         p.store(&ids[..MIN], b"state").unwrap();
         assert!(p.load(&ids, |_| Some(4)).is_err());
         let mut data = fs::read(&p.file).unwrap();
         data[HEADER] ^= 1;
         fs::write(&p.file, &data).unwrap();
+        p.prepare();
+        assert!(p.prepared.is_none());
         assert!(p.load(&ids, |_| Some(5)).is_err());
         fs::write(&p.file, &data[..HEADER - 1]).unwrap();
         assert!(p.load(&ids, |_| Some(5)).is_err());
@@ -345,7 +384,7 @@ mod tests {
         let dir = Scratch::new("permissions");
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(private_dir(&dir.0).is_err());
-        let p = dir.project();
+        let mut p = dir.project();
         std::os::unix::fs::symlink("/dev/null", &p.file).unwrap();
         assert!(p.load(&[0], |_| None).is_err());
     }
@@ -361,7 +400,7 @@ mod tests {
         let ids = vec![7; MIN + 1];
         p.store(&ids[..MIN], b"state").unwrap();
         fs::write(&b, b"replaced").unwrap();
-        let q = Project::open(&dir.0, &a).unwrap();
+        let mut q = Project::open(&dir.0, &a).unwrap();
         assert!(q.load(&ids, |_| panic!()).unwrap().is_none());
     }
 }

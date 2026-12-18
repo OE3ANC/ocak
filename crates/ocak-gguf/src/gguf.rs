@@ -130,6 +130,7 @@ pub struct GgufFile {
 
 struct Shard {
     path: PathBuf,
+    file: File,
     mmap: Mmap,
     /// Where this part's data section starts in the file.
     data_offset: u64,
@@ -139,6 +140,7 @@ struct Shard {
 
 /// One file's header, parsed.
 struct Parsed {
+    file: File,
     mmap: Mmap,
     version: u32,
     alignment: u64,
@@ -305,6 +307,7 @@ impl GgufFile {
             path: path.clone(),
             data_offset: first.data_offset,
             base: 0,
+            file: first.file,
             mmap: first.mmap,
         }];
         let (version, data_offset) = (first.version, first.data_offset);
@@ -345,6 +348,7 @@ impl GgufFile {
                 }));
                 shards.push(Shard {
                     path: f.clone(),
+                    file: part.file,
                     mmap: part.mmap,
                     data_offset: part.data_offset,
                     base,
@@ -502,6 +506,7 @@ fn read_one(path: &Path) -> R<Parsed> {
             }
         }
         Ok(Parsed {
+            file,
             mmap,
             version,
             alignment,
@@ -622,6 +627,12 @@ impl GgufFile {
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.index.get(name).map(|&i| &self.tensors[i])
+    }
+
+    /// Return the original open shard and absolute byte offset, even if its path was replaced.
+    pub fn tensor_file(&self, t: &TensorInfo) -> (&File, u64) {
+        let sh = &self.shards[self.shards.partition_point(|sh| sh.base <= t.offset).saturating_sub(1)];
+        (&sh.file, sh.data_offset + t.offset - sh.base)
     }
 
     pub fn tensor_data(&self, t: &TensorInfo) -> &[u8] {
@@ -994,6 +1005,14 @@ mod hardening_tests {
         assert_eq!(floats(&g, "b"), (0..40).map(|i| i as f32).collect::<Vec<_>>());
         assert_eq!(floats(&g, "c"), vec![7.0; 3]);
         assert_eq!(floats(&g, "d"), vec![-2.0; 5]);
+        #[cfg(unix)]
+        for t in &g.tensors {
+            use std::os::unix::fs::FileExt;
+            let (f, start) = g.tensor_file(t);
+            let mut data = vec![0; t.n_bytes as usize];
+            f.read_exact_at(&mut data, start).unwrap();
+            assert_eq!(data, g.tensor_data(t));
+        }
         assert_eq!(
             g.file_len(),
             (1..=3).map(|n| std::fs::metadata(part(n)).unwrap().len()).sum::<u64>()

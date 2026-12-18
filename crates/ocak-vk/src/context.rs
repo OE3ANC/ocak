@@ -120,6 +120,36 @@ unsafe fn par_copy(src: *const u8, dst: *mut u8, n: usize) {
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, part.min(n)) };
     });
 }
+
+/// # Safety
+/// dst must be writable for data.len() bytes and must not overlap data.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn read_gtt(file: &std::fs::File, start: u64, data: &[u8], dst: *mut u8) {
+    use std::os::fd::AsRawFd;
+    // Linux 6.14+. Unsupported kernels/filesystems and short reads use the original mmap.
+    const RWF_DONTCACHE: i32 = 0x80;
+    let dst = dst as usize;
+    let stride = data.len().div_ceil(4).max(1);
+    std::thread::scope(|scope| {
+        for (i, chunk) in data.chunks(stride).enumerate() {
+            let offset = i * stride;
+            scope.spawn(move || {
+                let target = (dst + offset) as *mut u8;
+                let vec = libc::iovec {
+                    iov_base: target.cast(),
+                    iov_len: chunk.len(),
+                };
+                // SAFETY: each iovec is disjoint and valid until this synchronous read returns.
+                let n = unsafe { libc::preadv2(file.as_raw_fd(), &vec, 1, (start + offset as u64) as _, RWF_DONTCACHE) };
+                if n != chunk.len() as isize {
+                    // SAFETY: same disjoint ranges, overwrite the entire chunk on short reads.
+                    unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), target, chunk.len()) };
+                }
+            });
+        }
+    });
+}
+
 /// Split-K attention scratch (partial softmax states); wraps with a barrier when exhausted.
 pub(crate) const ATTN_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Contexts at or below this many attended tokens use the single-pass attention kernel
@@ -812,6 +842,12 @@ impl VkContext {
     /// Allocates a GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer and copies `data` directly
     /// from host memory (no staging copy). Ideal for sparse MoE weights that spill beyond 12 GiB VRAM.
     pub fn create_gtt_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
+        self.create_gtt_buffer_with(data, None)
+    }
+
+    /// The optional source must describe the same bytes as the mapped slice. On Linux,
+    /// read those bytes directly into mapped GTT and avoid caching new pages twice.
+    pub fn create_gtt_buffer_with(self: &Arc<Self>, data: &[u8], source: Option<(&std::fs::File, u64)>) -> Result<Buffer, VkError> {
         let size = (data.len() as u64).max(16);
         unsafe {
             let (buf, mem) = alloc_raw_buffer(
@@ -829,7 +865,19 @@ impl VkContext {
                 size,
             };
             let ptr = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
-            par_copy(data.as_ptr(), ptr, data.len());
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if let Some((file, start)) = source {
+                // SAFETY: the mapped allocation is at least data.len() bytes and exclusively
+                // owned until the workers join. No thread touches another thread's chunk.
+                read_gtt(file, start, data, ptr);
+            } else {
+                par_copy(data.as_ptr(), ptr, data.len());
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            {
+                let _ = source;
+                par_copy(data.as_ptr(), ptr, data.len());
+            }
             self.device.unmap_memory(mem);
             Ok(buffer)
         }
@@ -1216,5 +1264,21 @@ mod device_select_tests {
         let devs = sample_devices();
         assert!(select_device_index(&devs, Some("9")).is_err());
         assert!(select_device_index(&devs, Some("no-such-gpu")).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn streamed_weights_match_mapped_bytes_and_recover_short_reads() {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let mut mapped = vec![0; 131_079];
+    f.read_exact_at(&mut mapped, 31).unwrap();
+    for start in [31, f.metadata().unwrap().len() - 3] {
+        let mut dst = vec![0x55; mapped.len() + 2];
+        // SAFETY: dst holds the whole slice and two guard bytes in a separate allocation.
+        unsafe { read_gtt(&f, start, &mapped, dst[1..].as_mut_ptr()) };
+        assert_eq!(&dst[1..dst.len() - 1], &mapped);
+        assert_eq!((dst[0], dst[dst.len() - 1]), (0x55, 0x55));
     }
 }

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+libc.workspace = true
 ash.workspace = true
 bytemuck.workspace = true
 half.workspace = true

@@ -60,6 +60,11 @@ def launch(args, trial, tasks):
                     request(args, name, messages, expected, trial)
                 row = json.loads(buf.getvalue())
                 row.update(pid=p.pid, ready_s=ready, launch_to_text_s=sent-start+row['ttft'])
+                try:
+                    counters = dict(line.split(': ') for line in Path(f'/proc/{p.pid}/io').read_text().splitlines())
+                    row['process_read_bytes'] = int(counters['read_bytes'])
+                except (OSError, KeyError, ValueError):
+                    pass
                 print(json.dumps(row), flush=True)
                 if name == 'initial':
                     if row['cache_n'] != (args.tokens if trial else 0):
