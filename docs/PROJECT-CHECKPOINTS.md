@@ -115,3 +115,40 @@ The frozen 65,561-token prompt and its expected answer were unchanged. The edit 
 In the prior build, the three cold runs read essentially the same amount, but the main weight loop varied from 8.50 to 23.29 seconds. This is consistent with varying effective I/O and transfer rates. The measurements do not identify a unique cause of the SSD or host stalls. With lazy experts and a matching tail the model load median was 2.30 seconds. Base checksum verification overlapped loading. The two restores together added a median 0.24 seconds on the request path.
 
 The target here is the first short answer. The first edited question within the same process took 4.14–4.20 seconds to start answering and the first longer tool follow-up took 7.02–7.46 seconds as more experts were loaded. The next tool follow-up took 1.66–1.67 seconds. Keep eager loading for workloads that prioritize sustained decoding over startup. These figures do not predict a machine reboot, a changed project prefix, long completions or storage under contention.
+
+## Background expert loading during generation
+
+Use `OCAK_QWEN4_BACKGROUND_MB` together with lazy experts and a saved project. A value of 0 or an unset variable keeps the original on-demand behavior. A positive value enables background reads and limits how much completed work the executor may install per single-token step. The limit rounds up to 16 MiB chunks and caps at 192 MiB. This setting does not change model quantization, routing, sampling, context capacity or expert placement.
+
+Four CPU workers read missing gate, up and down slices from the original GGUF shards. Single-token decoding starts the queue after prompt evaluation. Up to 12 jobs can be queued, active or awaiting installation, with up to 192 MiB of staged weight data in total. The workers never submit GPU commands or modify live buffers. Between tokens, the executor polls without waiting for unfinished reads and installs ready slices into the usual GTT or VRAM slots. It checks the missing mask again because a foreground request can win the race. A failed background read leaves demand loading available. No further work is scheduled while generation is idle, though already submitted jobs can finish.
+
+This shifts storage reads toward the beginning of a long response. The actual uploads take time between tokens, and a short response may finish before the model is fully populated. Once all slots are present the executor can skip per-layer routing readbacks. With `OCAK_QWEN4_TIMINGS=1`, the background completion line reports the number of decode steps since scheduling began, bytes installed by the queue and remaining missing slots. A zero remaining count indicates complete coverage. Both prefill and generation can also populate slots directly.
+
+### Measuring sustained decoding
+
+Use the frozen fixture and cold settings above. Copy **both** current Python scripts into its ci directory, leaving the frozen Rust files intact. Set the loader flags before creating the first checkpoint. For each configuration use a fresh output directory.
+
+```sh
+cp ci/coding_bench.py ci/project_bench.py "$fixture/ci/"
+export OCAK_QWEN4_LAZY_EXPERTS=1 OCAK_QWEN4_PROJECT_TAIL=1
+export OCAK_QWEN4_BACKGROUND_MB=96
+python3 "$fixture/ci/project_bench.py" --server target/release/ocakd --models "$MODELS" \
+    --out "$fixture/stream" --tokens 65536 --restarts 3 --cold-files \
+    --followups-at-ends --decode-tokens 512 > "$fixture/stream.jsonl"
+```
+
+The client starts another cold process per long trial. It changes only the question at the end of the document and requests a fixed numeric sequence with greedy decoding. The 65,565-token prompt reuses the 65,536-token base, leaving 29 prompt tokens to evaluate. The short 65,561-token prompt also reuses the 20-token extension. The numeric stream is a throughput probe. It does not evaluate programming accuracy. The client checks the generated prefix and token count. Server `predicted_per_second` includes the loading period during decode. Client `marks` are seconds from the HTTP request to each visible content event. Only interpret them as token windows when there is one event per token. For a window of 128, use 127 divided by the elapsed time between the first and last event.
+
+### Measured 512-token generation on the RX 6750 XT
+
+The table shows medians of three independent cold process launches per mode on the same release binary, checkpoint and Q4_K_XL shards. All files used for the cold test had zero page-cache residency before each launch. All three modes generated the same 512 tokens. Rates are tokens per second. P95 measures the 95th percentile of time between visible events in each run, then takes the median across runs.
+
+| Mode | First text (s) | First 128 | All 512 | Last 128 | Launch through completion (s) | P95 gap (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Eager | 12.35 | 31.76 | 30.76 | 29.86 | 29.00 | 41.09 |
+| Lazy | 8.17 | 11.91 | 17.17 | 20.38 | 38.15 | 102.76 |
+| Background, 96 MiB | 8.66 | 9.49 | 19.55 | 29.83 | 34.73 | 148.59 |
+
+All three 96 MiB trials installed 11.30 GiB via the background queue and reached zero missing slots at step 133. The initial 128 tokens were slower than lazy loading. The next 128 ran at 30.05 tokens/s. This strategy also reads more data for a 512-token request, about 26 GiB per process including readahead and overlapping reads. In one-off tuning runs, 48 MiB reached full coverage at step 251 and 192 MiB at step 72. At 192 MiB the P95 gap grew to 191 ms. The local launcher uses 96 MiB as a compromise. The source default is off.
+
+For the original short question with the exact extension hit, ten cold restarts reached first text in 4.32–5.48 s (median 5.13 s) and the two-token response completed in 4.92–6.09 s (median 5.72 s). The changed question used for the longer stream started answering in 8.56–9.05 s. The restart target refers to first visible text after process launch. It excludes the first build of the project checkpoint. Results apply to these prompts and this hardware, with no machine reboot or controller cache flush.

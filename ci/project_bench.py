@@ -2,6 +2,7 @@
 """Measure a cold project prefill and subsequent process restarts on a loopback Ocak server."""
 import argparse
 import contextlib
+import copy
 import io
 import re
 import json
@@ -29,6 +30,14 @@ def workload(args):
             hi = mid
     group = list(cases(source[:lo], 1))
     return [group[i] for i in (0, 3, 5, 6)]
+
+
+def decode_case(initial):
+    """Keep the original document and change the question for a long greedy stream."""
+    messages = copy.deepcopy(initial[1])
+    prefix, _ = messages[-1]['content'].rsplit('\n', 1)
+    messages[-1]['content'] = prefix + '\nList integers 1 through 999 separated by commas.'
+    return ('decode', messages, ','.join(map(str, range(1, 1000))))
 
 
 def cold_files(args):
@@ -82,7 +91,8 @@ def launch(args, trial, tasks):
                 buf = io.StringIO()
                 sent = time.monotonic()
                 with contextlib.redirect_stdout(buf):
-                    request(args, name, messages, expected, trial)
+                    request(args, name, messages, expected, trial,
+                            decode_tokens=args.decode_tokens if name == 'decode' else 0)
                 row = json.loads(buf.getvalue())
                 row.update(pid=p.pid, ready_s=ready, launch_to_text_s=sent-start+row['ttft'])
                 try:
@@ -93,6 +103,8 @@ def launch(args, trial, tasks):
                 if residency is not None:
                     row['resident_bytes_at_launch'] = residency
                 print(json.dumps(row), flush=True)
+                if name == 'decode' and (not row['correct'] or row['cache_n'] != args.tokens):
+                    raise RuntimeError('unexpected decode stream or cache hit length')
                 if name == 'initial':
                     expected_hit = args.tokens if trial else 0
                     tail = args.out / 'cache/project-tail.q4'
@@ -128,7 +140,11 @@ if __name__ == '__main__':
                         help='Linux only. Evict the selected GGUF shards, test binary and checkpoint before each restart and verify with fincore')
     parser.add_argument('--followups-at-ends', action='store_true',
                         help='check follow-up requests on the initial prefill and first and last restarts only')
+    parser.add_argument('--decode-tokens', type=int, default=0,
+                        help='after each short restart, launch another process for a fixed-length numeric stream (max 768)')
     args = parser.parse_args()
+    if not 0 <= args.decode_tokens <= 768:
+        parser.error('decode length must be 0 through 768')
     if args.tokens < 4096 or args.tokens % 512 or args.restarts < 1:
         parser.error('use a multiple of 512 >= 4096 and at least one restart')
     args.out.mkdir(mode=0o700)
@@ -138,3 +154,5 @@ if __name__ == '__main__':
             launch(args, run, tasks[:1])
         else:
             tasks = launch(args, run, tasks)
+        if run and args.decode_tokens:
+            launch(args, args.restarts + run, [decode_case(tasks[0])])

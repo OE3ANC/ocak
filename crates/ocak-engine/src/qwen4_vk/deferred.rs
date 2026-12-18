@@ -1,7 +1,12 @@
 //! Populate GPU expert slots only after routing a resumed project request.
+use super::GLayer;
 use super::{be, EngineError, GExp, GgufFile, Mat, VkContext};
+use crate::qwen4_exec::Layer;
+use ocak_gguf::TensorInfo;
 use rayon::prelude::*;
+#[cfg(unix)]
 use std::cell::RefCell;
+use std::sync::{mpsc, Arc};
 
 pub(super) struct Loader(rayon::ThreadPool);
 
@@ -19,7 +24,8 @@ impl Loader {
         Ok(Some(Self(pool)))
     }
 
-    pub(super) fn fill(&self, ctx: &VkContext, g: &GgufFile, e: &mut GExp, w: [&Mat; 3], ids: &[u32]) -> Result<u64, EngineError> {
+    pub(super) fn fill(&self, ctx: &VkContext, g: &GgufFile, e: &mut GExp, w: [&Mat; 3], source: Source<'_>) -> Result<u64, EngineError> {
+        let ids = source.ids();
         let missing = e.missing.as_mut().unwrap();
         let mut need = Vec::new();
         if ids.is_empty() {
@@ -66,7 +72,7 @@ impl Loader {
             }
             self.0.install(|| {
                 jobs.into_par_iter().try_for_each(|(k, id, chunk)| {
-                    read(g, w[k], id as u64 * sizes[k], chunk.len(), |data| {
+                    source.consume(g, w[k], k, id, chunk.len(), |data| {
                         chunk.write_copy_of_slice(data);
                         Ok(())
                     })
@@ -78,7 +84,7 @@ impl Loader {
                 (0..need.len() * 3).into_par_iter().try_for_each(|job| {
                     let k = job % 3;
                     let off = need[job / 3] as u64 * sizes[k];
-                    read(g, w[k], off, sizes[k] as usize, |data| {
+                    source.consume(g, w[k], k, need[job / 3], sizes[k] as usize, |data| {
                         ctx.upload_async(dst[k], off, data).map_err(be)
                     })
                 })
@@ -144,4 +150,253 @@ pub(super) fn prime_dense(g: &GgufFile) {
             });
         }
     });
+}
+
+/// A job owns only CPU bytes. Mapping, uploads and updating the missing mask stay
+/// on the executor side of the token boundary, after the previous submission.
+pub(super) struct Chunk {
+    layer: usize,
+    ids: Vec<u32>,
+    planes: [Vec<u8>; 3],
+}
+
+pub(super) enum Source<'a> {
+    Demand(&'a [u32]),
+    Ready(&'a Chunk),
+}
+
+impl Source<'_> {
+    fn ids(&self) -> &[u32] {
+        match self {
+            Self::Demand(ids) => ids,
+            Self::Ready(c) => &c.ids,
+        }
+    }
+
+    fn consume(
+        &self,
+        g: &GgufFile,
+        w: &Mat,
+        k: usize,
+        id: usize,
+        len: usize,
+        consume: impl FnOnce(&[u8]) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Demand(_) => read(g, w, id as u64 * len as u64, len, consume),
+            Self::Ready(c) => {
+                // A foreground request may have installed some of this chunk
+                // since it was queued. Index by original expert ID, not rank in need.
+                let at = c.ids.binary_search(&(id as u32)).expect("scheduled expert") * len;
+                consume(&c.planes[k][at..at + len])
+            }
+        }
+    }
+}
+
+const CHUNK_BYTES: usize = 16 << 20;
+const WINDOW: usize = 12;
+
+impl Chunk {
+    fn fetch(g: &GgufFile, layer: usize, ids: Vec<u32>, tensors: [TensorInfo; 3], count: usize) -> std::io::Result<Self> {
+        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+        for (t, bytes) in tensors.iter().zip(&mut planes) {
+            let len = t.n_bytes as usize / count;
+            bytes.resize(ids.len() * len, 0);
+            #[cfg(unix)]
+            let (f, base) = g.tensor_file(t);
+            for (&id, slot) in ids.iter().zip(bytes.chunks_exact_mut(len)) {
+                let off = id as usize * len;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    f.read_exact_at(slot, base + off as u64)?;
+                }
+                #[cfg(not(unix))]
+                slot.copy_from_slice(&g.tensor_data(t)[off..off + len]);
+            }
+        }
+        Ok(Self { layer, ids, planes })
+    }
+}
+
+#[derive(Default)]
+struct Cursor {
+    layer: usize,
+    id: usize,
+}
+
+impl Cursor {
+    fn next(&mut self, layers: &[GLayer]) -> Option<(usize, Vec<u32>, usize)> {
+        while let Some(l) = layers.get(self.layer) {
+            if let Some(e) = &l.exp {
+                if let Some(mask) = &e.missing {
+                    let bytes = (e.g_slice + e.u_slice + e.d_slice) as usize;
+                    if (1..=CHUNK_BYTES).contains(&bytes) {
+                        let mut ids = Vec::new();
+                        while self.id < mask.len() && ids.len() < CHUNK_BYTES / bytes {
+                            if mask[self.id] {
+                                ids.push(self.id as u32);
+                            }
+                            self.id += 1;
+                        }
+                        if !ids.is_empty() {
+                            return Some((self.layer, ids, mask.len()));
+                        }
+                    }
+                }
+            }
+            self.layer += 1;
+            self.id = 0;
+        }
+        None
+    }
+}
+
+pub(super) struct Background {
+    pool: rayon::ThreadPool,
+    tx: mpsc::Sender<std::io::Result<Chunk>>,
+    rx: mpsc::Receiver<std::io::Result<Chunk>>,
+    in_flight: usize,
+    cursor: Cursor,
+    per_step: usize,
+    steps: usize,
+    installed: u64,
+}
+
+impl Background {
+    pub(super) fn configured() -> Option<Self> {
+        let mb = std::env::var("OCAK_QWEN4_BACKGROUND_MB").ok()?.parse::<usize>().ok()?.min(192);
+        if mb == 0 {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|i| format!("ocak-read-{i}"))
+            .build()
+            .ok()?;
+        Some(Self {
+            pool,
+            tx,
+            rx,
+            in_flight: 0,
+            cursor: Cursor::default(),
+            per_step: mb.div_ceil(16),
+            steps: 0,
+            installed: 0,
+        })
+    }
+
+    pub(super) fn pump(
+        &mut self,
+        loader: &Loader,
+        ctx: &VkContext,
+        g: &Arc<GgufFile>,
+        weights: &[Layer],
+        layers: &mut [GLayer],
+    ) -> Result<bool, EngineError> {
+        self.steps += 1;
+        // Never wait on storage. A failed speculative read leaves the existing
+        // on-demand path responsible for this chunk.
+        for _ in 0..self.per_step {
+            let Ok(result) = self.rx.try_recv() else { break };
+            self.in_flight -= 1;
+            let Ok(chunk) = result else { continue };
+            let Some(e) = layers[chunk.layer].exp.as_mut().filter(|e| e.missing.is_some()) else {
+                continue;
+            };
+            let f = &weights[chunk.layer].ffn;
+            self.installed += loader.fill(ctx, g, e, [&f.gate_exps, &f.up_exps, &f.down_exps], Source::Ready(&chunk))?;
+        }
+        // Count queued, running and completed jobs together to bound resident
+        // staging memory even if generation stops with the queue full.
+        while self.in_flight < WINDOW {
+            let Some((il, ids, n)) = self.cursor.next(layers) else { break };
+            let f = &weights[il].ffn;
+            let tensors = [&f.gate_exps, &f.up_exps, &f.down_exps].map(|m| m.info.clone());
+            if tensors.iter().any(|t| t.n_bytes < n as u64 || !t.n_bytes.is_multiple_of(n as u64)) {
+                continue;
+            }
+            let tx = self.tx.clone();
+            let g = g.clone();
+            self.pool.spawn(move || {
+                let _ = tx.send(Chunk::fetch(&g, il, ids, tensors, n));
+            });
+            self.in_flight += 1;
+        }
+        if self.in_flight == 0 {
+            if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
+                let left: usize = layers
+                    .iter()
+                    .filter_map(|l| l.exp.as_ref()?.missing.as_ref())
+                    .map(|m| m.iter().filter(|&&b| b).count())
+                    .sum();
+                eprintln!(
+                    "[q4-load] background steps={} installed_bytes={} remaining={left}",
+                    self.steps, self.installed
+                );
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn prefetch_respects_expert_ids_after_foreground_hits() {
+        // Three F32 stacks with four experts and different row widths.
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        for i in 0..3u64 {
+            bytes.extend(1u64.to_le_bytes());
+            bytes.push(b'a' + i as u8);
+            bytes.extend(3u32.to_le_bytes());
+            for n in [i + 1, 1, 4] {
+                bytes.extend(n.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend((i * 32).to_le_bytes());
+        }
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        bytes.extend(0u8..112);
+        let path = std::env::temp_dir().join(format!(
+            "ocak-{}-prefetch-{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(&bytes).unwrap();
+        drop(file);
+        let g = GgufFile::open(&path).unwrap();
+        let tensors = [0, 1, 2].map(|i| g.tensors[i].clone());
+        let chunk = Chunk::fetch(&g, 0, vec![0, 2, 3], tensors.clone(), 4).unwrap();
+        assert_eq!(Source::Ready(&chunk).ids(), [0, 2, 3]);
+        for (k, t) in tensors.into_iter().enumerate() {
+            let mat = Mat { info: t };
+            let len = 4 * (k + 1);
+            // ID 2 was already served on demand, so its packed position must not
+            // shift the bytes supplied for the last requested expert.
+            for id in [0, 3] {
+                Source::Ready(&chunk)
+                    .consume(&g, &mat, k, id, len, |data| {
+                        assert_eq!(data, &g.tensor_data(&mat.info)[id * len..(id + 1) * len]);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+        drop(g);
+        std::fs::remove_file(path).unwrap();
+    }
 }

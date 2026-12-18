@@ -45,14 +45,15 @@ def cases(code, run):
                                      '\nEnd of excerpt.\nWhat is the decimal value of MAX_IDS?')], '47'
 
 
-def request(args, name, messages, expected, run):
-    payload = dict(model=args.model, messages=messages, temperature=0, max_tokens=16,
+def request(args, name, messages, expected, run, *, decode_tokens=0):
+    payload = dict(model=args.model, messages=messages, temperature=0, max_tokens=decode_tokens or 16,
                    reasoning_effort='none', stream=True)
     data = json.dumps(payload).encode()
     req = urllib.request.Request(f'http://127.0.0.1:{args.port}/v1/chat/completions',
                                  data, {'Content-Type': 'application/json'})
     start = time.monotonic()
     first = timings = None
+    marks = []
     text = ''
     with urllib.request.urlopen(req, timeout=1200) as response:
         for line in response:
@@ -67,14 +68,28 @@ def request(args, name, messages, expected, run):
             timings = event.get('timings', timings)
             for choice in event['choices']:
                 content = choice['delta'].get('content') or ''
-                if content and first is None:
-                    first = time.monotonic() - start
+                if content and (decode_tokens or first is None):
+                    elapsed = time.monotonic() - start
+                    if first is None:
+                        first = elapsed
+                    if decode_tokens:
+                        marks.append(round(elapsed, 6))
                 text += content
     if timings is None:
         raise RuntimeError('missing final timings')
+    correct = text.strip() == expected
+    extra = {}
+    if decode_tokens:
+        # Content events can carry multiple tokens. Only report token-window rates
+        # when this numeric stream yielded exactly one event per generated token.
+        correct = bool(text) and expected.startswith(text) and timings['predicted_n'] == decode_tokens
+        extra['marks'] = marks
+        if len(marks) == decode_tokens and decode_tokens >= 128:
+            extra['last_128_tps'] = 127 / (marks[-1] - marks[-128])
+        expected = expected[:len(text)]
     print(json.dumps(dict(case=name, run=run, sha256=hashlib.sha256(data).hexdigest(),
                           ttft=first, seconds=time.monotonic()-start, answer=text.strip(),
-                          expected=expected, correct=text.strip()==expected, **timings)), flush=True)
+                          expected=expected, correct=correct, **extra, **timings)), flush=True)
     return timings['prompt_n']
 
 

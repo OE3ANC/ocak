@@ -236,6 +236,7 @@ pub struct Qwen4VkExec {
     #[cfg(unix)]
     project: Option<project::Project>,
     deferred: Option<deferred::Loader>,
+    background: Option<deferred::Background>,
     gguf: Arc<GgufFile>,
     gs: GrowState,
     /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
@@ -1099,6 +1100,7 @@ impl Qwen4VkExec {
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             #[cfg(unix)]
             project,
+            background: deferred.as_ref().and_then(|_| deferred::Background::configured()),
             deferred,
             gguf: Arc::clone(&g),
             gs: GrowState {
@@ -2503,11 +2505,13 @@ impl Qwen4VkExec {
                 }
                 let f = &self.cpu.weights().0[il].ffn;
                 let exp = self.layers[il].exp.as_mut().unwrap();
-                fetched += self
-                    .deferred
-                    .as_ref()
-                    .unwrap()
-                    .fill(&ctx, &self.gguf, exp, [&f.gate_exps, &f.up_exps, &f.down_exps], &ids)?;
+                fetched += self.deferred.as_ref().unwrap().fill(
+                    &ctx,
+                    &self.gguf,
+                    exp,
+                    [&f.gate_exps, &f.up_exps, &f.down_exps],
+                    deferred::Source::Demand(&ids),
+                )?;
                 rec = ctx.try_begin().map_err(be)?;
                 rec.set_defer_barriers(defer_barriers());
             }
@@ -2750,6 +2754,13 @@ impl Executor for Qwen4VkExec {
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        // Only single-token decoding drives prefetch. Never delay prompt restore
+        // or the first logits with bulk expert I/O.
+        if let (Some(bg), Some(loader)) = (&mut self.background, &self.deferred) {
+            if bg.pump(loader, &self.ctx, &self.gguf, self.cpu.weights().0, &mut self.layers)? {
+                self.background = None;
+            }
+        }
         self.want_h = out.hidden && out.logits;
         let r = self.run(&[token], pos, out.logits);
         self.want_h = false;
