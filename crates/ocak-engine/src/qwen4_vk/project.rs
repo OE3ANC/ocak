@@ -1,6 +1,5 @@
 //! Private, single-project, text-only snapshot for aligned Qwen4 Vulkan prefixes.
-//! Only finished indexer groups are persisted. Future pooling starts at pos0 / kpool,
-//! so neither raw keys nor position triples before this boundary are read again.
+//! The optional assistant-boundary extension also carries any unfinished indexer group.
 use super::{be, Buffer, EngineError, Executor, GMixer, Qwen4VkExec};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -74,6 +73,23 @@ impl Project {
         })
     }
 
+    // A companion file is useful only for the exact base that produced it. The
+    // header includes the model, token digest and verified body checksum.
+    fn tail(&self, base: usize) -> Option<Self> {
+        if !std::env::var("OCAK_QWEN4_PROJECT_TAIL").is_ok_and(|v| v == "1") {
+            return None;
+        }
+        let (_, _, hdr) = self.header().ok()??;
+        if hdr[16..48] != self.key || hdr[8..16] != (base as u64).to_le_bytes() {
+            return None;
+        }
+        Some(Self {
+            file: self.file.with_file_name("project-tail.q4"),
+            key: Sha256::digest(hdr).into(),
+            prepared: None,
+        })
+    }
+
     fn store(&self, tokens: &[u32], body: &[u8]) -> io::Result<()> {
         let dir = self.file.parent().unwrap();
         private_dir(dir)?;
@@ -127,7 +143,7 @@ impl Project {
     pub(super) fn prepare(&mut self) {
         let start = Instant::now();
         let Ok(Some((mut f, len, hdr))) = self.header() else { return };
-        if &hdr[..8] != MAGIC || hdr[16..48] != self.key || len > 1 << 30 {
+        if &hdr[..8] != MAGIC || hdr[16..48] != self.key || !(HEADER as u64..=1 << 30).contains(&len) {
             return;
         }
         let Ok(mut data) = allocate(len as usize - HEADER) else { return };
@@ -139,7 +155,7 @@ impl Project {
         }
     }
 
-    fn load(&mut self, tokens: &[u32], size: impl FnOnce(usize) -> Option<usize>) -> io::Result<Option<(usize, Vec<u8>)>> {
+    fn load(&mut self, base: usize, tokens: &[u32], size: impl FnOnce(usize) -> Option<usize>) -> io::Result<Option<(usize, Vec<u8>)>> {
         let prepared = self.prepared.take();
         let Some((mut f, file_len, hdr)) = self.header()? else {
             return Ok(None);
@@ -149,7 +165,7 @@ impl Project {
             || hdr[16..48] != self.key
             || n < MIN
             || n >= tokens.len()
-            || !n.is_multiple_of(BLOCK)
+            || !valid_boundary(base, n)
             || hdr[48..80] != Sha256::digest(bytemuck::cast_slice(&tokens[..n]))[..]
         {
             return Ok(None);
@@ -185,8 +201,31 @@ fn checksum(body: &[u8]) -> [u8; 32] {
     Sha256::digest(bytemuck::cast_slice(&leaves)).into()
 }
 
+fn valid_boundary(base: usize, n: usize) -> bool {
+    if base == 0 {
+        n.is_multiple_of(BLOCK)
+    } else {
+        base.is_multiple_of(BLOCK) && n > base && n - base <= BLOCK
+    }
+}
+
+// (byte offset, byte count) for complete pages and the written rows of
+// each K and V plane of the final partial page. Never serialize unused slots.
+fn pages(base: usize, n: usize, k: usize, v: usize) -> [(usize, usize); 3] {
+    let end = n / 16 * 16;
+    let last = end * (k + v);
+    [
+        (base * (k + v), (end - base) * (k + v)),
+        (last, n % 16 * k),
+        (last + 16 * k, n % 16 * v),
+    ]
+}
+
 impl Qwen4VkExec {
-    fn layout(&self, n: usize) -> Option<(usize, Vec<(&Buffer, usize)>)> {
+    fn layout(&self, base: usize, n: usize) -> Option<(usize, Vec<(&Buffer, usize, usize)>)> {
+        if !valid_boundary(base, n) {
+            return None;
+        }
         let (width, streams, _, n_kv, hd, _) = self.cpu.dims();
         let (_, dim, _, pool) = self.cpu.idx_params();
         let hist = if self.ple_layer.is_some() {
@@ -196,36 +235,55 @@ impl Qwen4VkExec {
         };
         let mut linear = 16 + 4 * (n + hist);
         let mut buffers = Vec::new();
+        let (k, v) = ocak_vk::kv_row_words(n_kv, hd);
+        if pool != 0 && !n.is_multiple_of(pool) {
+            buffers.push((&self.b.pos3_all, n / pool * pool * 12, n % pool * 12));
+        }
         for l in &self.layers {
             match &l.mixer {
                 GMixer::Linear { conv_state, ssm_state, .. } => linear += (conv_state.size() + ssm_state.size()) as usize,
                 GMixer::Full { kv, idx, .. } => {
-                    buffers.push((kv, n / 16 * ocak_vk::kv_page_words(n_kv, hd) as usize * 4));
+                    for (off, len) in pages(base, n, k * 4, v * 4) {
+                        if len > 0 {
+                            buffers.push((kv, off, len));
+                        }
+                    }
                     if let Some(ix) = idx {
-                        if pool == 0 || !n.is_multiple_of(pool) {
+                        if pool == 0 || !base.is_multiple_of(pool) || (base == 0 && !n.is_multiple_of(pool)) {
                             return None;
                         }
-                        buffers.push((&ix.pooled, n / pool * dim * 4));
+                        buffers.push((&ix.pooled, base / pool * dim * 4, (n / pool - base / pool) * dim * 4));
+                        if !n.is_multiple_of(pool) {
+                            buffers.push((&ix.raw, n / pool * pool * dim * 4, n % pool * dim * 4));
+                        }
                     }
                 }
             }
         }
-        if buffers.iter().any(|(b, len)| *len as u64 > b.size()) {
+        if buffers.iter().any(|(b, off, len)| (off + len) as u64 > b.size()) {
             return None;
         }
         Some((linear, buffers))
     }
 
-    pub(super) fn write_project(&self, tokens: &[u32], blob: &[u8]) -> Result<(), EngineError> {
+    pub(super) fn write_project(&self, base: usize, tokens: &[u32], blob: &[u8]) -> Result<(), EngineError> {
         let Some(project) = &self.project else { return Ok(()) };
+        let companion;
+        let project = if base > 0 {
+            let Some(tail) = project.tail(base) else { return Ok(()) };
+            companion = tail;
+            &companion
+        } else {
+            project
+        };
         let start = Instant::now();
-        let Some((linear, buffers)) = self.layout(tokens.len()) else {
+        let Some((linear, buffers)) = self.layout(base, tokens.len()) else {
             return Ok(());
         };
         if linear != blob.len() {
             return Ok(());
         }
-        let len = linear + buffers.iter().map(|(_, n)| *n).sum::<usize>();
+        let len = linear + buffers.iter().map(|(_, _, n)| *n).sum::<usize>();
         let mut body = match allocate(len) {
             Ok(v) => v,
             Err(e) => {
@@ -235,8 +293,8 @@ impl Qwen4VkExec {
         };
         body[..linear].copy_from_slice(blob);
         let mut at = linear;
-        for (buf, len) in buffers {
-            self.ctx.download(buf, 0, &mut body[at..at + len]).map_err(be)?;
+        for (buf, off, len) in buffers {
+            self.ctx.download(buf, off as u64, &mut body[at..at + len]).map_err(be)?;
             at += len;
         }
         match project.store(tokens, &body) {
@@ -251,14 +309,21 @@ impl Qwen4VkExec {
         Ok(())
     }
 
-    pub(super) fn read_project(&mut self, tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
-        let Some(mut project) = self.project.take() else { return Ok(None) };
+    pub(super) fn read_project(&mut self, base: usize, tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
+        let candidate = if base == 0 {
+            self.project.take()
+        } else {
+            self.project.as_ref().and_then(|p| p.tail(base))
+        };
+        let Some(mut project) = candidate else { return Ok(None) };
         let start = Instant::now();
-        let result = project.load(tokens, |n| {
-            let (linear, bufs) = self.layout(n)?;
-            Some(linear + bufs.iter().map(|(_, n)| *n).sum::<usize>())
+        let result = project.load(base, tokens, |n| {
+            let (linear, bufs) = self.layout(base, n)?;
+            Some(linear + bufs.iter().map(|(_, _, n)| *n).sum::<usize>())
         });
-        self.project = Some(project);
+        if base == 0 {
+            self.project = Some(project);
+        }
         let (n, mut body) = match result {
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(None),
@@ -268,14 +333,14 @@ impl Qwen4VkExec {
             }
         };
         let read = start.elapsed();
-        let (linear, buffers) = self.layout(n).unwrap();
+        let (linear, buffers) = self.layout(base, n).unwrap();
         if body[..8] != (n as u64).to_le_bytes() || body[8..8 + n * 4] != *bytemuck::cast_slice::<u32, u8>(&tokens[..n]) {
             return Ok(None);
         }
         let mut at = linear;
-        for (buf, len) in buffers {
+        for (buf, off, len) in buffers {
             for (i, piece) in body[at..at + len].chunks(CHUNK).enumerate() {
-                self.ctx.upload_async(buf, (i * CHUNK) as u64, piece).map_err(be)?;
+                self.ctx.upload_async(buf, (off + i * CHUNK) as u64, piece).map_err(be)?;
             }
             at += len;
         }
@@ -334,6 +399,47 @@ mod tests {
     }
 
     #[test]
+    fn extension_only_serializes_written_kv_rows() {
+        // K8/V4 example with different row sizes. No bytes from the base or
+        // the unwritten end of either plane can be persisted.
+        let base = 65536;
+        for extra in 1..=BLOCK {
+            let at = base * 14;
+            let ranges = pages(base, base + extra, 9, 5);
+            let mut rows = Vec::new();
+            for (off, len) in ranges {
+                rows.extend(off..off + len);
+            }
+            let mut expected = Vec::new();
+            for start in (0..extra).step_by(16) {
+                let page = at + start * 14;
+                let n = 16.min(extra - start);
+                expected.extend(page..page + 9 * n);
+                expected.extend(page + 144..page + 144 + 5 * n);
+            }
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[test]
+    fn extension_requires_its_base_and_exact_tokens() {
+        let dir = Scratch::new("tail");
+        let mut p = dir.project();
+        let mut ids = vec![42; MIN + 25];
+        let n = MIN + 20;
+        p.store(&ids[..n], b"tail").unwrap();
+        assert_eq!(p.load(MIN, &ids, |_| Some(4)).unwrap(), Some((n, b"tail".to_vec())));
+        for base in [0, MIN - 1, MIN - BLOCK, MIN + BLOCK] {
+            assert!(p.load(base, &ids, |_| panic!()).unwrap().is_none());
+        }
+        ids[n - 1] = 1;
+        assert!(p.load(MIN, &ids, |_| panic!()).unwrap().is_none());
+        assert!(!valid_boundary(MIN, MIN));
+        assert!(valid_boundary(MIN, MIN + BLOCK));
+        assert!(!valid_boundary(MIN, MIN + BLOCK + 1));
+    }
+
+    #[test]
     fn only_aligned_new_prefixes_are_saved() {
         assert_eq!(boundary(65544, 0), Some(65536));
         assert_eq!(boundary(65544, 65536), None);
@@ -347,17 +453,17 @@ mod tests {
         let dir = Scratch::new("match");
         let mut p = dir.project();
         let mut ids = vec![7; MIN + 1];
-        assert!(p.load(&ids, |_| None).unwrap().is_none());
+        assert!(p.load(0, &ids, |_| None).unwrap().is_none());
         p.store(&ids[..MIN], b"old").unwrap();
         p.prepare();
         assert!(p.prepared.is_some());
         p.store(&ids[..MIN], b"new").unwrap();
         ids[MIN] = 99;
-        assert_eq!(p.load(&ids, |_| Some(3)).unwrap(), Some((MIN, b"new".to_vec())));
-        assert!(p.load(&ids[..MIN], |_| panic!()).unwrap().is_none());
+        assert_eq!(p.load(0, &ids, |_| Some(3)).unwrap(), Some((MIN, b"new".to_vec())));
+        assert!(p.load(0, &ids[..MIN], |_| panic!()).unwrap().is_none());
         ids[1] = 0;
         p.prepare();
-        assert!(p.load(&ids, |_| panic!()).unwrap().is_none());
+        assert!(p.load(0, &ids, |_| panic!()).unwrap().is_none());
         assert_eq!(p.file.metadata().unwrap().mode() & 0o077, 0);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
@@ -368,15 +474,15 @@ mod tests {
         let mut p = dir.project();
         let ids = vec![9; MIN + 1];
         p.store(&ids[..MIN], b"state").unwrap();
-        assert!(p.load(&ids, |_| Some(4)).is_err());
+        assert!(p.load(0, &ids, |_| Some(4)).is_err());
         let mut data = fs::read(&p.file).unwrap();
         data[HEADER] ^= 1;
         fs::write(&p.file, &data).unwrap();
         p.prepare();
         assert!(p.prepared.is_none());
-        assert!(p.load(&ids, |_| Some(5)).is_err());
+        assert!(p.load(0, &ids, |_| Some(5)).is_err());
         fs::write(&p.file, &data[..HEADER - 1]).unwrap();
-        assert!(p.load(&ids, |_| Some(5)).is_err());
+        assert!(p.load(0, &ids, |_| Some(5)).is_err());
     }
 
     #[test]
@@ -386,7 +492,7 @@ mod tests {
         assert!(private_dir(&dir.0).is_err());
         let mut p = dir.project();
         std::os::unix::fs::symlink("/dev/null", &p.file).unwrap();
-        assert!(p.load(&[0], |_| None).is_err());
+        assert!(p.load(0, &[0], |_| None).is_err());
     }
 
     #[test]
@@ -401,6 +507,6 @@ mod tests {
         p.store(&ids[..MIN], b"state").unwrap();
         fs::write(&b, b"replaced").unwrap();
         let mut q = Project::open(&dir.0, &a).unwrap();
-        assert!(q.load(&ids, |_| panic!()).unwrap().is_none());
+        assert!(q.load(0, &ids, |_| panic!()).unwrap().is_none());
     }
 }

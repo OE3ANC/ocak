@@ -14,12 +14,12 @@ Restart with the same model, executable, environment and project directory. Send
 
 ## Lifetime and limits
 
-- Each directory holds one `project.q4`. Creation uses a private temporary file, file sync, atomic replacement and directory sync. Stop the server before deleting a project's file to forget it. The next eligible prompt will recreate it.
+- Each directory holds a base file `project.q4` and optionally an extension `project-tail.q4`. Creation uses a private temporary file, file sync, atomic replacement and directory sync. Stop the server before deleting both project files to forget it. The next eligible prompt will recreate it.
 - Treat the file like the original prompt. It contains token IDs and internal state **without encryption**. Use trusted storage, a directory owned by the current user with mode 0700, and a single writer. The checksum detects damage and does not authenticate an untrusted author.
 - The checkpoint precedes the final assistant marker on a 512-token boundary. The prefix must add at least 4,096 tokens beyond the current cache hit. Short continuations keep using memory. Another eligible prefill can replace the prior snapshot. There is no per-client cache isolation within the same server.
-- Only completed KV pages and pooled indexer groups are stored. Earlier raw indexer keys and position triples are unnecessary across a complete group boundary. State also includes token history, PLE convolution history and all recurrent convolution and SSM buffers. The next token always runs through the model.
+- The base stores completed KV pages and pooled indexer groups. Earlier raw indexer keys and position triples are unnecessary across a complete group boundary. State also includes token history, PLE convolution history and all recurrent convolution and SSM buffers. The next token always runs through the model.
 - The format checks the executable digest, paths and filesystem metadata of every GGUF shard, selected inference flags, token digest, expected buffer sizes and a chunked SHA-256 checksum. A rebuild or changed shard can cause a cache miss. This is a local cache, not a portable interchange format.
-- Writes and default reads are synchronous. Parallel loading can read a checkpoint in advance. Allow extra system RAM for the serialized snapshot and space for two files during replacement. The 512 MiB setting limits retained in-memory recurrent snapshots, not the disk file or transient allocations. A model reload still loads the weights.
+- Writes and default reads are synchronous. Parallel loading can read a checkpoint in advance. Allow extra system RAM for the serialized snapshot and space for two files during replacement. The 512 MiB setting limits retained in-memory recurrent snapshots, not the disk file or transient allocations. Every process loads its own weights.
 - Benchmark coverage is limited to Qwen4 Vulkan text chat with MTP and prompt lookup disabled. Other architectures, image prompts and raw completions without the assistant marker do not produce this checkpoint.
 
 ## Process restart test
@@ -73,3 +73,45 @@ On a Radeon RX 6750 XT with 32 GiB system memory, the prompt contained 65,561 to
 The first run of the new binary took 276.54 s to first text, including a 46.47 s weight load, fixture sizing, a 226.23 s prefix prefill and a 1.76 s checkpoint write. The previous build took 257.45 s on its initial run. Treat these as individual observations with different cache conditions.
 
 For the second series, change both loader variables to 2 and 2304 respectively. This series reused the checkpoint and exact 227,629-character Rust excerpt from the first series. The four request hashes and answers matched the baseline in all runs. The median time to the complete first response was 9.52 s with two workers. Checkpoint upload and final verification took a median 143 ms on the request path after overlapping file reads and checksums with model loading. The median storage read volume through the first response was 13.81 GiB with two workers. The two configurations ran consecutively, so cache state and storage throughput can affect the comparison. These measurements do not establish a ten-second upper bound or a speedup for cold machine boots.
+
+## Cold project resumes
+
+The following opt-in settings target frequent restarts with a previously saved Qwen4 project. The default weight loader and base checkpoint still work separately.
+
+```sh
+export OCAK_QWEN4_LAZY_EXPERTS=1 OCAK_QWEN4_PROJECT_TAIL=1
+```
+
+With lazy expert loading and an existing project file, Ocak reserves its usual expert buffers and initializes the dense weights. For batches smaller than 32 tokens it reads the GPU router's chosen expert IDs back to the CPU. Six workers read any missing slices of the gate, up and down tensors from the open GGUF shards. They write directly into coherent host buffers or use the Vulkan upload queue for resident weights. The GPU uses those same IDs for inference. Every layer tracks its own loaded slots. A batch of 32 or more fills the remaining slots in each layer before the grouped operations. There is no separate weight service. The storage and synchronization costs move into the first uses of each expert, which can slow subsequent tokens and edited questions. The setting does not reduce required GPU memory.
+
+The tail setting saves an additional recurrent snapshot up to the assistant boundary when a new aligned base is written. The extension stores only the additional KV rows, indexer data and recurrent state including token history. It includes the unfinished pool's raw keys and positions when needed. Its key is the SHA-256 digest of the base header, including the base checksum. A request loads the base first and can use the extension only if its prefix, model, base and layout match. An edited question can therefore use the aligned state. Both files contain private, unencrypted data. A stale extension may remain on disk until replaced or deleted. Keep a single writer per project.
+
+### Reproducing the cold measurements
+
+Use the frozen fixture instructions above, with the current `ci/project_bench.py` copied into the fixture. The benchmark requires Linux, `posix_fadvise` and util-linux `fincore`. Use a dedicated test model directory and stop other users of these files before testing. The cold option evicts the selected files from the system page cache, which can slow other processes that use the same files. No system-wide flush or privileged command is needed. It verifies zero resident bytes per file before starting the timer. OS libraries, shader caches and the SSD controller can remain warm.
+
+```sh
+export OCAK_QWEN4_GROW=0 OCAK_QWEN4_LOAD_WORKERS=2 OCAK_QWEN4_LOAD_KEEP_MB=2304
+export OCAK_QWEN4_PB=512 OCAK_QWEN4_VRAM_EXPERTS_MB=7000 OCAK_QWEN4_GTT_EXPERTS_MB=14400
+export OCAK_QWEN4_LAZY_EXPERTS=1 OCAK_QWEN4_PROJECT_TAIL=1
+python3 "$fixture/ci/project_bench.py" --server target/release/ocakd --models "$MODELS" \
+    --out "$fixture/cold" --tokens 65536 --restarts 10 --cold-files --followups-at-ends > "$fixture/cold.jsonl"
+```
+
+### RX 6750 XT measurements with Q4_K_XL
+
+Full restarts, measured from process launch through the first visible text, include the first HTTP request, model loading, state restoration and suffix evaluation. Every restart used a new process after waiting for the old one to exit. Cold runs started with zero resident bytes across the two GGUF shards, test binary and all applicable checkpoint files. Storage reads are per-process medians through the first complete answer, measured via Linux /proc. The runs were sequential and sample sizes are small.
+
+| Test | Trials | Restored tokens | Storage GiB | First text median (range), s | Complete answer median, s |
+|---|---:|---:|---:|---:|---:|
+| Cold, previous build 0f36385 | 3 | 65,536 | 23.19 | 10.69 (10.45–25.24) | 10.77 |
+| Cold, lazy experts only | 3 | 65,536 | 11.30 | 7.99 (7.91–8.13) | 8.37 |
+| Cold, lazy experts and tail | 10 | 65,556 | 6.53 | 4.42 (4.30–5.52) | 4.97 |
+| Cold, changed question | 3 | 65,536 | 11.75 | 8.26 (8.17–8.27) | 8.67 |
+| No eviction, lazy experts and tail | 3 | 65,556 | 0.12 | 3.43 (3.36–3.80) | 3.84 |
+
+The frozen 65,561-token prompt and its expected answer were unchanged. The edit was the 65,563-token tail_edit case. The first run with no snapshot took 239.25 seconds, including writing 905,281,664 bytes for the aligned state and 66,676,944 for the extension. Tests used two load workers, 2304 MiB mmap budget, fixed capacity 66,560 and the default dense upload path. The optional OCAK_QWEN4_PRIME_DENSE experiment was left unset.
+
+In the prior build, the three cold runs read essentially the same amount, but the main weight loop varied from 8.50 to 23.29 seconds. This is consistent with varying effective I/O and transfer rates. The measurements do not identify a unique cause of the SSD or host stalls. With lazy experts and a matching tail the model load median was 2.30 seconds. Base checksum verification overlapped loading. The two restores together added a median 0.24 seconds on the request path.
+
+The target here is the first short answer. The first edited question within the same process took 4.14–4.20 seconds to start answering and the first longer tool follow-up took 7.02–7.46 seconds as more experts were loaded. The next tool follow-up took 1.66–1.67 seconds. Keep eager loading for workloads that prioritize sustained decoding over startup. These figures do not predict a machine reboot, a changed project prefix, long completions or storage under contention.

@@ -290,6 +290,13 @@ pub trait Executor: Send {
     fn save_project(&self, _tokens: &[u32], _blob: &[u8]) -> Result<(), EngineError> {
         Ok(())
     }
+    /// Optional extension from the aligned project snapshot to the assistant boundary.
+    fn save_project_tail(&self, _base: usize, _tokens: &[u32], _blob: &[u8]) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn restore_project_tail(&mut self, _base: usize, _tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
+        Ok(None)
+    }
     fn restore_project(&mut self, _tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
         Ok(None)
     }

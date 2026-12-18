@@ -1272,6 +1272,10 @@ impl NativeEngine {
             if let Some((n, blob)) = self.exec.restore_project(&tokens)? {
                 self.checkpoints.insert(&tokens[..n], blob);
                 cache_n = n;
+                if let Some((end, tail)) = self.exec.restore_project_tail(n, &tokens)? {
+                    self.checkpoints.insert(&tokens[..end], tail);
+                    cache_n = end;
+                }
             }
         }
         let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
@@ -1414,6 +1418,12 @@ impl NativeEngine {
                             Ok(Some(blob)) if self.checkpoints.enabled() => {
                                 if project_at == Some(seg_end) {
                                     if let Err(e) = self.exec.save_project(&tokens[..seg_end], &blob) {
+                                        self.pager.release(&pages);
+                                        return Err(e);
+                                    }
+                                }
+                                if let Some(base) = project_at.filter(|&b| b < seg_end && linear_snap_at == Some(seg_end)) {
+                                    if let Err(e) = self.exec.save_project_tail(base, &tokens[..seg_end], &blob) {
                                         self.pager.release(&pages);
                                         return Err(e);
                                     }

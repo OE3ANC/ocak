@@ -86,3 +86,37 @@ impl Drop for Buffer {
         }
     }
 }
+
+/// A scoped mapping that unmaps even on an early return or unwind.
+pub struct HostMapping<'a> {
+    buffer: &'a mut Buffer,
+    ptr: *mut std::mem::MaybeUninit<u8>,
+}
+
+impl Buffer {
+    /// # Safety
+    /// The allocation must be host-visible and coherent. All device accesses must be
+    /// complete before mapping and no submissions may reference it until unmap.
+    pub unsafe fn map_host(&mut self) -> Result<HostMapping<'_>, VkError> {
+        // SAFETY: the caller guarantees exclusive access to this host-visible allocation.
+        let ptr = unsafe { self.ctx.device.map_memory(self.mem, 0, self.size, vk::MemoryMapFlags::empty())? };
+        Ok(HostMapping {
+            buffer: self,
+            ptr: ptr.cast(),
+        })
+    }
+}
+
+impl HostMapping<'_> {
+    pub fn bytes(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
+        // SAFETY: the exclusive buffer borrow outlives this mapped slice.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.buffer.size as usize) }
+    }
+}
+
+impl Drop for HostMapping<'_> {
+    fn drop(&mut self) {
+        // SAFETY: every successful mapping is owned by exactly one guard.
+        unsafe { self.buffer.ctx.device.unmap_memory(self.buffer.mem) }
+    }
+}

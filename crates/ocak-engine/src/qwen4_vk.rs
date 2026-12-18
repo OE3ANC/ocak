@@ -3,6 +3,7 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
+mod deferred;
 #[cfg(unix)]
 mod project;
 use crate::exec::{EngineError, Executor, Out};
@@ -83,6 +84,7 @@ enum GMixer {
 
 /// Routed experts of one layer on the device: stacked `[n_expert]` tensors in VRAM or host-visible GTT.
 struct GExp {
+    missing: Option<Vec<bool>>,
     gate: GMat,
     up: GMat,
     down: GMat,
@@ -233,6 +235,7 @@ pub struct Qwen4VkExec {
     shrink_on: bool,
     #[cfg(unix)]
     project: Option<project::Project>,
+    deferred: Option<deferred::Loader>,
     gguf: Arc<GgufFile>,
     gs: GrowState,
     /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
@@ -293,12 +296,26 @@ fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, Engin
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Load {
+    Mapped,
+    Stream,
+    Deferred,
+}
+
 /// Uploads a stacked expert tensor to VRAM (`gtt == false`) or into host-visible GTT memory.
-fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool, stream: bool) -> Result<GMat, EngineError> {
+fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool, load: Load) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
     let raw = g.tensor_data(&m.info);
-    let buf = if gtt {
-        ctx.create_gtt_buffer_with(raw, stream.then(|| g.tensor_file(&m.info)))
+    let buf = if load == Load::Deferred {
+        if gtt {
+            ctx.create_gtt_buffer(raw.len() as u64)
+        } else {
+            ctx.create_device_buffer(raw.len() as u64)
+        }
+        .map_err(be)?
+    } else if gtt {
+        ctx.create_gtt_buffer_with(raw, (load == Load::Stream).then(|| g.tensor_file(&m.info)))
             .map_err(be)?
     } else {
         let b = ctx.create_device_buffer(raw.len() as u64).map_err(be)?;
@@ -428,15 +445,15 @@ fn build_exp(
     w: [&Mat; 3],
     pl: Place,
     n_exp_total: usize,
-    stream: bool,
+    load: Load,
 ) -> Result<Option<GExp>, EngineError> {
     if pl == Place::Cpu {
         return Ok(None);
     }
     let gtt = pl != Place::Resident;
-    let gate = upload_experts(ctx, g, w[0], gtt, stream)?;
-    let up = upload_experts(ctx, g, w[1], gtt, stream)?;
-    let down = upload_experts(ctx, g, w[2], gtt, stream)?;
+    let gate = upload_experts(ctx, g, w[0], gtt, load)?;
+    let up = upload_experts(ctx, g, w[1], gtt, load)?;
+    let down = upload_experts(ctx, g, w[2], gtt, load)?;
     let (g_slice, u_slice, d_slice) = (
         gate.m as u64 * gate.row_bytes,
         up.m as u64 * up.row_bytes,
@@ -447,6 +464,7 @@ fn build_exp(
         _ => None,
     };
     Ok(Some(GExp {
+        missing: (load == Load::Deferred).then(|| vec![true; n_exp_total]),
         g_slice,
         u_slice,
         d_slice,
@@ -731,6 +749,8 @@ impl Qwen4VkExec {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0)
             .min(8);
+        let deferred = deferred::Loader::configured()?;
+        let initial = if deferred.is_some() { Load::Deferred } else { Load::Mapped };
         let parallel = workers > 0 && n_host > 0;
         // Keep a bounded subset in the page cache when the machine has headroom.
         let mut keep = env_mb("OCAK_QWEN4_LOAD_KEEP_MB").unwrap_or(0);
@@ -826,7 +846,7 @@ impl Qwen4VkExec {
                 let exp = if parallel && matches!(place[il], Place::Host(_)) {
                     None
                 } else {
-                    build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total, false)?
+                    build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total, initial)?
                 };
                 match place[il] {
                     Place::Cpu => n_cpu += 1,
@@ -881,13 +901,28 @@ impl Qwen4VkExec {
                 }
                 Some(p)
             });
+            #[cfg(unix)]
+            if deferred.is_some() && std::env::var_os("OCAK_QWEN4_PRIME_DENSE").is_some() {
+                scope.spawn(|| deferred::prime_dense(&g));
+            }
             let load_host = || -> Result<Vec<(usize, Option<GExp>)>, EngineError> {
                 let mut out = Vec::new();
                 while let Some(&(il, stream)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     let f = &layers_w[il].ffn;
                     out.push((
                         il,
-                        build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total, stream)?,
+                        build_exp(
+                            &ctx,
+                            &g,
+                            [&f.gate_exps, &f.up_exps, &f.down_exps],
+                            place[il],
+                            n_exp_total,
+                            if stream && initial != Load::Deferred {
+                                Load::Stream
+                            } else {
+                                initial
+                            },
+                        )?,
                     ));
                 }
                 Ok(out)
@@ -1064,6 +1099,7 @@ impl Qwen4VkExec {
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             #[cfg(unix)]
             project,
+            deferred,
             gguf: Arc::clone(&g),
             gs: GrowState {
                 budget: budget_for,
@@ -1325,7 +1361,7 @@ impl Qwen4VkExec {
                     }
                 }
             } else if eff != Place::Cpu {
-                self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total, false)?;
+                self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total, Load::Mapped)?;
             }
             self.gs.place[il] = eff;
         }
@@ -1400,9 +1436,9 @@ impl Qwen4VkExec {
         // The MTP block runs one token at a time, so its experts never take the grouped path that copies a layer
         // into the staging buffers: their size does not matter here.
         let f = &l.ffn;
-        let gate = upload_experts(&ctx, mg, &f.gate_exps, true, false)?;
-        let up = upload_experts(&ctx, mg, &f.up_exps, true, false)?;
-        let down = upload_experts(&ctx, mg, &f.down_exps, true, false)?;
+        let gate = upload_experts(&ctx, mg, &f.gate_exps, true, Load::Mapped)?;
+        let up = upload_experts(&ctx, mg, &f.up_exps, true, Load::Mapped)?;
+        let down = upload_experts(&ctx, mg, &f.down_exps, true, Load::Mapped)?;
         let (g_slice, u_slice, d_slice) = (
             gate.m as u64 * gate.row_bytes,
             up.m as u64 * up.row_bytes,
@@ -1428,6 +1464,7 @@ impl Qwen4VkExec {
         let layer = GLayer {
             ple: None,
             exp: Some(GExp {
+                missing: None,
                 g_slice,
                 u_slice,
                 d_slice,
@@ -1502,7 +1539,7 @@ impl Qwen4VkExec {
         rec.barrier();
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
         self.rec_ffn_in(rec, l, 1);
-        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l));
+        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), false);
         rec.hc_combine_add_batch(&b.res, &b.sh_out, &b.moe_up, &b.inj_f, nn, st, 1);
         rec.barrier();
     }
@@ -2132,7 +2169,7 @@ impl Qwen4VkExec {
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
     /// With `sh` (decode-sized, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
     /// experts' barrier phases instead of before them, so they overlap the router, lookup and PCIe copies.
-    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>) {
+    fn rec_routed(&self, rec: &mut ocak_vk::Recorder<'_>, e: &GExp, bt: u32, il: usize, sh: Option<&GLayer>, routed: bool) {
         let b = &self.b;
         debug_assert!(sh.is_none() || bt <= 4);
         let (n_exp, n_used) = self.cpu.n_expert_used();
@@ -2142,7 +2179,9 @@ impl Qwen4VkExec {
         if let Some(l) = sh {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
-        rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        if !routed {
+            rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        }
         rec.barrier();
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
@@ -2380,6 +2419,7 @@ impl Qwen4VkExec {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(usize::MAX);
         let n_layers = self.layers.len().min(lim);
+        let mut fetched = 0u64;
         let n_exp = self.cpu.n_expert_used().0;
         let mut ffn_in = vec![0f32; tokens.len() * n];
         let mut router = vec![0f32; tokens.len() * n_exp];
@@ -2437,9 +2477,44 @@ impl Qwen4VkExec {
             } else {
                 self.rec_ffn_dense(&mut rec, l, bt);
             }
+            // The same top-k IDs both select the weights to fetch and drive the GPU matmuls.
+            let mut routed = false;
+            if l.exp.as_ref().is_some_and(|e| e.missing.is_some()) {
+                let mut ids = Vec::new();
+                if bt < 32 {
+                    let used = self.cpu.n_expert_used().1;
+                    ids.resize(bt as usize * used, 0u32);
+                    rec.moe_topk_softmax_batch(
+                        &self.b.router,
+                        &self.b.top_ids,
+                        &self.b.top_w,
+                        n_exp as u32,
+                        used as u32,
+                        1.0,
+                        None,
+                        bt,
+                    );
+                    rec.barrier();
+                    rec.finish_and_read(&mut [(&self.b.top_ids, 0, bytemuck::cast_slice_mut(&mut ids))])
+                        .map_err(be)?;
+                    routed = true;
+                } else {
+                    rec.finish_and_wait().map_err(be)?;
+                }
+                let f = &self.cpu.weights().0[il].ffn;
+                let exp = self.layers[il].exp.as_mut().unwrap();
+                fetched += self
+                    .deferred
+                    .as_ref()
+                    .unwrap()
+                    .fill(&ctx, &self.gguf, exp, [&f.gate_exps, &f.up_exps, &f.down_exps], &ids)?;
+                rec = ctx.try_begin().map_err(be)?;
+                rec.set_defer_barriers(defer_barriers());
+            }
+            let l = &self.layers[il];
             match &l.exp {
                 Some(e) => {
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l));
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), routed);
                     rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
                     rec.barrier();
                 }
@@ -2460,6 +2535,9 @@ impl Qwen4VkExec {
         if pending_cpu {
             rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
             rec.barrier();
+        }
+        if fetched > 0 && std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
+            eprintln!("[q4-load] deferred_bytes={fetched} tokens={bt}");
         }
         let hw = (st * nn) as usize; // floats of one 4-stream residual row
         if self.vbt >= 2 {
@@ -2620,12 +2698,21 @@ impl Executor for Qwen4VkExec {
 
     #[cfg(unix)]
     fn save_project(&self, tokens: &[u32], blob: &[u8]) -> Result<(), EngineError> {
-        self.write_project(tokens, blob)
+        self.write_project(0, tokens, blob)
     }
 
     #[cfg(unix)]
     fn restore_project(&mut self, tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
-        self.read_project(tokens)
+        self.read_project(0, tokens)
+    }
+
+    #[cfg(unix)]
+    fn save_project_tail(&self, base: usize, tokens: &[u32], blob: &[u8]) -> Result<(), EngineError> {
+        self.write_project(base, tokens, blob)
+    }
+    #[cfg(unix)]
+    fn restore_project_tail(&mut self, base: usize, tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
+        self.read_project(base, tokens)
     }
 
     fn kv_capacity(&self) -> Option<usize> {
