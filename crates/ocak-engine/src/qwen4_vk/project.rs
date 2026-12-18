@@ -1,0 +1,367 @@
+//! Private, single-project, text-only snapshot for aligned Qwen4 Vulkan prefixes.
+//! Only finished indexer groups are persisted. Future pooling starts at pos0 / kpool,
+//! so neither raw keys nor position triples before this boundary are read again.
+use super::{be, Buffer, EngineError, Executor, GMixer, Qwen4VkExec};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const MAGIC: &[u8; 8] = b"OCAKQ4P1";
+const BLOCK: usize = 512;
+const MIN: usize = 4096;
+const HEADER: usize = 8 + 8 + 32 + 32 + 32;
+const CHUNK: usize = 16 << 20;
+
+pub(super) struct Project {
+    file: PathBuf,
+    key: [u8; 32],
+}
+
+fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let m = dir.symlink_metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(io::Error::other("project directory must be private and owned by this user"));
+    }
+    Ok(())
+}
+
+impl Project {
+    pub(super) fn configured(model: &Path) -> Option<Self> {
+        let dir = std::env::var_os("OCAK_QWEN4_PROJECT_DIR").filter(|p| !p.is_empty())?;
+        match Self::open(Path::new(&dir), model) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("ocak: project cache disabled: {e}");
+                None
+            }
+        }
+    }
+
+    fn open(dir: &Path, model: &Path) -> io::Result<Self> {
+        private_dir(dir)?;
+        let mut h = Sha256::new();
+        h.update(MAGIC);
+        for path in ocak_gguf::model_files(model) {
+            let path = path.canonicalize()?;
+            let m = path.metadata()?;
+            h.update(path.as_os_str().as_encoded_bytes());
+            for v in [m.dev(), m.ino(), m.len(), m.ctime() as u64, m.ctime_nsec() as u64] {
+                h.update(v.to_le_bytes());
+            }
+        }
+        // Invalidate across binary changes, including kernel/layout changes.
+        h.update(Sha256::digest(fs::read(std::env::current_exe()?)?));
+        for key in [
+            "OCAK_KV_QUANT",
+            "OCAK_QWEN4_DENSE",
+            "OCAK_QWEN4_LAYERS",
+            "OCAK_QWEN4_PB",
+            "OCAK_QWEN4_SHORT_PREFILL",
+        ] {
+            h.update(format!("{key}={:?}", std::env::var_os(key)));
+        }
+        Ok(Self {
+            file: dir.join("project.q4"),
+            key: h.finalize().into(),
+        })
+    }
+
+    fn store(&self, tokens: &[u32], body: &[u8]) -> io::Result<()> {
+        let dir = self.file.parent().unwrap();
+        private_dir(dir)?;
+        let tmp = dir.join(format!(
+            ".project-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let result = (|| {
+            f.write_all(MAGIC)?;
+            f.write_all(&(tokens.len() as u64).to_le_bytes())?;
+            f.write_all(&self.key)?;
+            f.write_all(&Sha256::digest(bytemuck::cast_slice(tokens)))?;
+            f.write_all(&checksum(body))?;
+            f.write_all(body)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &self.file)?;
+            File::open(dir)?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+
+    fn load(&self, tokens: &[u32], size: impl FnOnce(usize) -> Option<usize>) -> io::Result<Option<(usize, Vec<u8>)>> {
+        let mut f = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.file)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let m = f.metadata()?;
+        if !m.is_file() || m.mode() & 0o077 != 0 || m.uid() != self.file.parent().unwrap().metadata()?.uid() {
+            return Err(io::Error::other("unsafe checkpoint permissions"));
+        }
+        let mut hdr = [0u8; HEADER];
+        f.read_exact(&mut hdr)?;
+        let n = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+        if &hdr[..8] != MAGIC
+            || hdr[16..48] != self.key
+            || n < MIN
+            || n >= tokens.len()
+            || !n.is_multiple_of(BLOCK)
+            || hdr[48..80] != Sha256::digest(bytemuck::cast_slice(&tokens[..n]))[..]
+        {
+            return Ok(None);
+        }
+        let Some(len) = size(n) else { return Ok(None) };
+        if m.len() != HEADER as u64 + len as u64 {
+            return Err(io::Error::other("wrong checkpoint length"));
+        }
+        let mut data = allocate(len)?;
+        f.read_exact(&mut data)?;
+        if checksum(&data) != hdr[80..] {
+            return Err(io::Error::other("checkpoint checksum mismatch"));
+        }
+        Ok(Some((n, data)))
+    }
+}
+
+fn allocate(n: usize) -> io::Result<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(io::Error::other)?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
+// SHA-256 over ordered, independently hashed 1 MiB chunks.
+fn checksum(body: &[u8]) -> [u8; 32] {
+    let leaves: Vec<[u8; 32]> = body.par_chunks(1 << 20).map(|p| Sha256::digest(p).into()).collect();
+    Sha256::digest(bytemuck::cast_slice(&leaves)).into()
+}
+
+impl Qwen4VkExec {
+    fn layout(&self, n: usize) -> Option<(usize, Vec<(&Buffer, usize)>)> {
+        let (width, streams, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, dim, _, pool) = self.cpu.idx_params();
+        let hist = if self.ple_layer.is_some() {
+            (self.ple_conv.0 as usize - 1) * self.ple_conv.1 as usize * streams * width
+        } else {
+            0
+        };
+        let mut linear = 16 + 4 * (n + hist);
+        let mut buffers = Vec::new();
+        for l in &self.layers {
+            match &l.mixer {
+                GMixer::Linear { conv_state, ssm_state, .. } => linear += (conv_state.size() + ssm_state.size()) as usize,
+                GMixer::Full { kv, idx, .. } => {
+                    buffers.push((kv, n / 16 * ocak_vk::kv_page_words(n_kv, hd) as usize * 4));
+                    if let Some(ix) = idx {
+                        if pool == 0 || !n.is_multiple_of(pool) {
+                            return None;
+                        }
+                        buffers.push((&ix.pooled, n / pool * dim * 4));
+                    }
+                }
+            }
+        }
+        if buffers.iter().any(|(b, len)| *len as u64 > b.size()) {
+            return None;
+        }
+        Some((linear, buffers))
+    }
+
+    pub(super) fn write_project(&self, tokens: &[u32], blob: &[u8]) -> Result<(), EngineError> {
+        let Some(project) = &self.project else { return Ok(()) };
+        let start = Instant::now();
+        let Some((linear, buffers)) = self.layout(tokens.len()) else {
+            return Ok(());
+        };
+        if linear != blob.len() {
+            return Ok(());
+        }
+        let len = linear + buffers.iter().map(|(_, n)| *n).sum::<usize>();
+        let mut body = match allocate(len) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("ocak: project allocation failed: {e}");
+                return Ok(());
+            }
+        };
+        body[..linear].copy_from_slice(blob);
+        let mut at = linear;
+        for (buf, len) in buffers {
+            self.ctx.download(buf, 0, &mut body[at..at + len]).map_err(be)?;
+            at += len;
+        }
+        match project.store(tokens, &body) {
+            Ok(()) => eprintln!(
+                "[project] saved tokens={} bytes={} ms={:.3}",
+                tokens.len(),
+                HEADER + len,
+                start.elapsed().as_secs_f64() * 1000.
+            ),
+            Err(e) => eprintln!("ocak: project write skipped: {e}"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_project(&mut self, tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
+        let Some(project) = &self.project else { return Ok(None) };
+        let start = Instant::now();
+        let result = project.load(tokens, |n| {
+            let (linear, bufs) = self.layout(n)?;
+            Some(linear + bufs.iter().map(|(_, n)| *n).sum::<usize>())
+        });
+        let (n, mut body) = match result {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                eprintln!("ocak: ignoring project checkpoint: {e}");
+                return Ok(None);
+            }
+        };
+        let read = start.elapsed();
+        let (linear, buffers) = self.layout(n).unwrap();
+        if body[..8] != (n as u64).to_le_bytes() || body[8..8 + n * 4] != *bytemuck::cast_slice::<u32, u8>(&tokens[..n]) {
+            return Ok(None);
+        }
+        let mut at = linear;
+        for (buf, len) in buffers {
+            for (i, piece) in body[at..at + len].chunks(CHUNK).enumerate() {
+                self.ctx.upload_async(buf, (i * CHUNK) as u64, piece).map_err(be)?;
+            }
+            at += len;
+        }
+        self.ctx.upload_flush();
+        let bytes = body.len() + HEADER;
+        body.truncate(linear);
+        body.shrink_to_fit();
+        if !self.import_linear_state(&body)? {
+            return Ok(None);
+        }
+        eprintln!(
+            "[project] restored tokens={n} bytes={bytes} read_verify_ms={:.3} ms={:.3}",
+            read.as_secs_f64() * 1000.,
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        Ok(Some((n, body)))
+    }
+}
+
+pub(super) fn boundary(end: usize, cached: usize) -> Option<usize> {
+    let n = end.saturating_sub(1) / BLOCK * BLOCK;
+    (n >= cached.saturating_add(MIN)).then_some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ocak-project-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+        fn project(&self) -> Project {
+            Project {
+                file: self.0.join("project.q4"),
+                key: [42; 32],
+            }
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_aligned_new_prefixes_are_saved() {
+        assert_eq!(boundary(65544, 0), Some(65536));
+        assert_eq!(boundary(65544, 65536), None);
+        assert_eq!(boundary(4096, 0), None);
+        assert_eq!(boundary(4097, 0), Some(4096));
+        assert_eq!(boundary(8193, 4096), Some(8192));
+    }
+
+    #[test]
+    fn project_requires_exact_prefix_and_fresh_logits() {
+        let dir = Scratch::new("match");
+        let p = dir.project();
+        let mut ids = vec![7; MIN + 1];
+        assert!(p.load(&ids, |_| None).unwrap().is_none());
+        p.store(&ids[..MIN], b"old").unwrap();
+        p.store(&ids[..MIN], b"new").unwrap();
+        ids[MIN] = 99;
+        assert_eq!(p.load(&ids, |_| Some(3)).unwrap(), Some((MIN, b"new".to_vec())));
+        assert!(p.load(&ids[..MIN], |_| panic!()).unwrap().is_none());
+        ids[1] = 0;
+        assert!(p.load(&ids, |_| panic!()).unwrap().is_none());
+        assert_eq!(p.file.metadata().unwrap().mode() & 0o077, 0);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn detects_corruption_truncation_and_wrong_layout() {
+        let dir = Scratch::new("bad");
+        let p = dir.project();
+        let ids = vec![9; MIN + 1];
+        p.store(&ids[..MIN], b"state").unwrap();
+        assert!(p.load(&ids, |_| Some(4)).is_err());
+        let mut data = fs::read(&p.file).unwrap();
+        data[HEADER] ^= 1;
+        fs::write(&p.file, &data).unwrap();
+        assert!(p.load(&ids, |_| Some(5)).is_err());
+        fs::write(&p.file, &data[..HEADER - 1]).unwrap();
+        assert!(p.load(&ids, |_| Some(5)).is_err());
+    }
+
+    #[test]
+    fn rejects_public_directory_and_symlink() {
+        let dir = Scratch::new("permissions");
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&dir.0).is_err());
+        let p = dir.project();
+        std::os::unix::fs::symlink("/dev/null", &p.file).unwrap();
+        assert!(p.load(&[0], |_| None).is_err());
+    }
+
+    #[test]
+    fn second_model_shard_invalidates_snapshot() {
+        let dir = Scratch::new("shards");
+        let a = dir.0.join("a-00001-of-00002.gguf");
+        let b = dir.0.join("a-00002-of-00002.gguf");
+        fs::write(&a, b"first").unwrap();
+        fs::write(&b, b"second").unwrap();
+        let p = Project::open(&dir.0, &a).unwrap();
+        let ids = vec![7; MIN + 1];
+        p.store(&ids[..MIN], b"state").unwrap();
+        fs::write(&b, b"replaced").unwrap();
+        let q = Project::open(&dir.0, &a).unwrap();
+        assert!(q.load(&ids, |_| panic!()).unwrap().is_none());
+    }
+}

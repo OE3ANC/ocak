@@ -1260,6 +1260,20 @@ impl NativeEngine {
             self.pager.release(&pages);
             return Err(e);
         }
+        // Disk restoration requires the target capacity. Never overwrite an active memory hit.
+        let mut cache_n = cache_n;
+        if cache_n == 0
+            && !has_images
+            && !self.rec_ok
+            && self.cfg.arch == "qwen4exp"
+            && self.checkpoints.enabled()
+            && std::env::var_os("OCAK_NO_LINEAR_SNAP").is_none()
+        {
+            if let Some((n, blob)) = self.exec.restore_project(&tokens)? {
+                self.checkpoints.insert(&tokens[..n], blob);
+                cache_n = n;
+            }
+        }
         let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
             let need = pos / PAGE_TOKENS + 1;
             while pages.len() < need {
@@ -1336,9 +1350,14 @@ impl NativeEngine {
             let mut bounds = snap_points.clone();
             // Keep the assistant boundary and optionally a nearby document checkpoint.
             let linear_snap_at = self.linear_snap_point(&tokens, cache_n, has_images);
-            let anchor = linear_snap_at
+            let project_at = linear_snap_at
                 .filter(|_| self.checkpoints.enabled())
-                .and_then(|k| Checkpoints::anchor(k, cache_n));
+                .and_then(|k| self.exec.project_boundary(k, cache_n));
+            let anchor = project_at.or_else(|| {
+                linear_snap_at
+                    .filter(|_| self.checkpoints.enabled())
+                    .and_then(|k| Checkpoints::anchor(k, cache_n))
+            });
             if let Some(k) = linear_snap_at {
                 bounds.extend(anchor);
                 bounds.push(k);
@@ -1392,7 +1411,15 @@ impl NativeEngine {
                             eprintln!("[q4-ms] save pos={seg_end} ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
                         }
                         match result {
-                            Ok(Some(blob)) if self.checkpoints.enabled() => self.checkpoints.insert(&tokens[..seg_end], blob),
+                            Ok(Some(blob)) if self.checkpoints.enabled() => {
+                                if project_at == Some(seg_end) {
+                                    if let Err(e) = self.exec.save_project(&tokens[..seg_end], &blob) {
+                                        self.pager.release(&pages);
+                                        return Err(e);
+                                    }
+                                }
+                                self.checkpoints.insert(&tokens[..seg_end], blob);
+                            }
                             Ok(b) => mid_snap = b.map(|b| (tokens[..seg_end].to_vec(), b)),
                             Err(e) => {
                                 self.pager.release(&pages);

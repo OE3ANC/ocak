@@ -833,6 +833,7 @@ impl AppState {
             max_ctx: self.cfg.max_ctx,
             kv_pages,
         };
+        let load_start = Instant::now();
         let res = tokio::task::spawn_blocking(move || NativeEngine::load_with_draft(&path, opts, draft))
             .await
             .map_err(|e| e.to_string())
@@ -848,6 +849,9 @@ impl AppState {
                 return Err(e);
             }
         };
+        if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
+            eprintln!("[project] model_load_ms={:.3}", load_start.elapsed().as_secs_f64() * 1000.);
+        }
         let vram = eng.estimated_vram_bytes();
         let (fam, jinja) = resolve_for(&eng.tokenizer);
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());

@@ -3,6 +3,8 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
+#[cfg(unix)]
+mod project;
 use crate::exec::{EngineError, Executor, Out};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
 use ocak_gguf::GgufFile;
@@ -229,6 +231,8 @@ pub struct Qwen4VkExec {
     /// First capacity: the tiers are this doubled.
     cap_base: usize,
     shrink_on: bool,
+    #[cfg(unix)]
+    project: Option<project::Project>,
     gguf: Arc<GgufFile>,
     gs: GrowState,
     /// Text RoPE offset (positions after images) and, for the chunk being recorded, whether it needs the multimodal
@@ -945,6 +949,8 @@ impl Qwen4VkExec {
             pb,
             cap_base: cap,
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
+            #[cfg(unix)]
+            project: project::Project::configured(&g.path),
             gguf: Arc::clone(&g),
             gs: GrowState {
                 budget: budget_for,
@@ -2492,6 +2498,22 @@ fn short_width(pb: usize, slots: Option<usize>, used: usize) -> usize {
 }
 
 impl Executor for Qwen4VkExec {
+    #[cfg(unix)]
+    fn project_boundary(&self, end: usize, cached: usize) -> Option<usize> {
+        self.project.as_ref()?;
+        project::boundary(end, cached)
+    }
+
+    #[cfg(unix)]
+    fn save_project(&self, tokens: &[u32], blob: &[u8]) -> Result<(), EngineError> {
+        self.write_project(tokens, blob)
+    }
+
+    #[cfg(unix)]
+    fn restore_project(&mut self, tokens: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
+        self.read_project(tokens)
+    }
+
     fn kv_capacity(&self) -> Option<usize> {
         Some(self.cap)
     }

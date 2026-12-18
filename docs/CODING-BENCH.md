@@ -60,3 +60,5 @@ python3 ci/coding_compare.py prior.jsonl fast.jsonl
 ```
 
 The ladder sizes the Rust source with the local token count endpoint. The exact rendered count is in prompt_n. Each level extends the same document, so initial times include prefix reuse after the first level. Check the server logs for prompt trimming. The branch occurs once at each level, then the identical request is replayed twice by default. These retries can restore a later checkpoint and are separate cases. In ladder mode --rounds counts the branch including retries, run denotes the target in Ki tokens, and -1 denotes a final early-edit control on a short source. No long prompt is replayed from scratch for that control.
+
+See [persistent project checkpoints](PROJECT-CHECKPOINTS.md) for the Qwen4 Vulkan process restart benchmark.
