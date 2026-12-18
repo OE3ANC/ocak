@@ -235,6 +235,8 @@ pub struct Qwen4VkExec {
     shrink_on: bool,
     #[cfg(unix)]
     project: Option<project::Project>,
+    #[cfg(unix)]
+    predictor: Option<project::predict::Predictor>,
     deferred: Option<deferred::Loader>,
     background: Option<deferred::Background>,
     gguf: Arc<GgufFile>,
@@ -1100,6 +1102,8 @@ impl Qwen4VkExec {
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             #[cfg(unix)]
             project,
+            #[cfg(unix)]
+            predictor: None,
             background: deferred.as_ref().and_then(|_| deferred::Background::configured()),
             deferred,
             gguf: Arc::clone(&g),
@@ -2513,6 +2517,10 @@ impl Qwen4VkExec {
                     rec.finish_and_wait().map_err(be)?;
                 }
                 let f = &self.cpu.weights().0[il].ffn;
+                #[cfg(unix)]
+                if let Some(pred) = &mut self.predictor {
+                    pred.record(il, &ids);
+                }
                 let exp = self.layers[il].exp.as_mut().unwrap();
                 fetched += self.deferred.as_ref().unwrap().fill(
                     &ctx,
@@ -2770,10 +2778,23 @@ impl Executor for Qwen4VkExec {
         if !adaptive {
             self.pump_background(started)?;
         }
+        #[cfg(unix)]
+        if let Some(pred) = &mut self.predictor {
+            pred.begin_decode();
+        }
         self.want_h = out.hidden && out.logits;
         let r = self.run(&[token], pos, out.logits);
         self.want_h = false;
         r?;
+        #[cfg(unix)]
+        if let Some(pred) = &mut self.predictor {
+            if pred.done() {
+                pred.save();
+                self.predictor = None;
+            } else {
+                pred.prefetch(&self.gguf, self.cpu.weights().0, &self.layers);
+            }
+        }
         if adaptive {
             self.pump_background(started)?;
         }
@@ -2781,6 +2802,13 @@ impl Executor for Qwen4VkExec {
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        // Overlap the first read-ahead window with the final prompt segment.
+        #[cfg(unix)]
+        if out.logits {
+            if let Some(pred) = &mut self.predictor {
+                pred.prefetch(&self.gguf, self.cpu.weights().0, &self.layers);
+            }
+        }
         if std::env::var("OCAK_QWEN4_NOBATCH").is_ok() {
             for (i, &t) in tokens.iter().enumerate() {
                 self.run(&[t], pos0 + i, out.logits && i + 1 == tokens.len())?;

@@ -1,5 +1,6 @@
 //! Private, single-project, text-only snapshot for aligned Qwen4 Vulkan prefixes.
 //! The optional assistant-boundary extension also carries any unfinished indexer group.
+pub(super) mod predict;
 use super::{be, Buffer, EngineError, Executor, GMixer, Qwen4VkExec};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -356,6 +357,9 @@ impl Qwen4VkExec {
             read.as_secs_f64() * 1000.,
             start.elapsed().as_secs_f64() * 1000.
         );
+        if base == 0 {
+            self.predictor = predict::Predictor::open(self, tokens, n);
+        }
         Ok(Some((n, body)))
     }
 }

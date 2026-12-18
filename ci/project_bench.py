@@ -49,9 +49,10 @@ def cold_files(args):
     if not shards:
         shards = [args.models / (args.model + '.gguf')]
     files = shards + [args.out / 'cache/project.q4', args.server]
-    tail = args.out / 'cache/project-tail.q4'
-    if tail.exists():
-        files.append(tail)
+    for name in ('project-tail.q4', 'project-routes.q4'):
+        companion = args.out / 'cache' / name
+        if companion.exists():
+            files.append(companion)
     # The server fsyncs its own checkpoints. No global sync or cache flush.
     for path in files:
         with path.open('rb') as f:

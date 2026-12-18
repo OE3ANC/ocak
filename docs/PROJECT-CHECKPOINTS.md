@@ -216,3 +216,39 @@ Engine time sums the foreground and transfer timers from step 129 through the fi
 All four accelerated long trials reached first text in 8.26–8.96 s and decoded the final 256 tokens at 32.11–32.18 tokens/s. Shorter windows can dip below 32.
 
 The five completed short exact-prompt restarts with the higher limit reached first text in 4.33–6.39 s (median 4.71 s). One additional launch received SIGTERM before first text and was replaced. These short requests end before the higher limit applies.
+
+### Predictive expert caching on Unix
+
+`OCAK_QWEN4_PREDICT_STEPS` enables project-specific read-ahead with lazy experts and adaptive background loading. It defaults to zero (disabled). A positive value sets the prediction horizon in decode steps, capped at 16. The experiment uses the 96 MiB adaptive control with `OCAK_QWEN4_AFTER_128_MB=0`.
+
+* Creating the base checkpoint still uses normal prefill. The first successful base restore starts learning. While the demand path reads the router's top IDs, the predictor records the first observed decode step for each layer and expert. IDs already seen during prompt processing are excluded from prediction. Layers with all weights installed need no additional GPU readback.
+* At step 128 the executor atomically replaces `project-routes.q4` in the same private directory. The profile stores a one-byte timing code per expert per layer, plus the checkpoint header. It uses the project identity, expert count, base length, prefix digest and checksum. Missing, mismatched and corrupt profiles fall back to learning. A short run that never reaches step 128 leaves the previous profile intact. The observation window counts single-token forwards across the restored executor, so it can span requests. Like the other project files, the profile is unencrypted. Delete it with the other files when forgetting a project.
+* On a subsequent restore the first prediction window overlaps the final prompt segment. Each decode step advances the window. Two CPU workers read predicted gate, up and down tensor slices into reusable scratch buffers to populate the OS file cache. The executor skips already installed slots and limits outstanding speculative reads to 512 MiB. It neither pins these pages nor waits for a successful read. Unused predictions can increase disk traffic. The normal demand path and live router still control the weights used for inference.
+* With `OCAK_QWEN4_TIMINGS=1`, the server reports profile hint count and requested read-ahead bytes. Neither is a measured page-cache hit count. The cold benchmark also evicts the profile when present. For paired trials, retain a copy after one training run and restore that same private file before each cold launch, including the control. Use one server at a time.
+
+#### Predictive profile on the RX 6750 XT
+
+The local experiment uses the following overrides with the lazy project profile above. The default predictor remains off.
+
+```sh
+export OCAK_QWEN4_VRAM_EXPERTS_MB=7310 OCAK_QWEN4_GTT_EXPERTS_MB=14400
+export OCAK_QWEN4_BACKGROUND_MB=96 OCAK_QWEN4_TARGET_MS=100
+export OCAK_QWEN4_AFTER_128_MB=0 OCAK_QWEN4_PREDICT_STEPS=4
+```
+
+This fits 21 expert cache slots per host layer on this card, leaving little VRAM for other applications. A slot count of 19 sustained about 30.6 tokens/s on the changed stream, and 20 sustained about 31.5. Both schedules use the same 21 slots in the final comparison. Use `OCAK_QWEN4_PREDICT_STEPS=0` for the adaptive control.
+
+The training request asked for integers 1 through 999 after the frozen Rust excerpt. Its 10,352-byte profile contained 1,551 first-use hints. Repeat trials use the same question. Changed trials start at 101, retaining the same Rust source and base checkpoint. The two questions leave 29 and 31 uncached prompt tokens respectively. Scoring checks the actual greedy sequence including whitespace, with a matching 512-token control per question. This is a timing probe on two related continuations. It does not measure coding accuracy or performance on unrelated tasks.
+
+After closing a competing WebGL workload, we ran two cold pairs in opposite orders per question. The table shows medians. First text includes launch, model load, restore and prompt processing. P95 measures the first 127 visible gaps. Sustained throughput covers the last 256 tokens. All six files (two GGUF shards, executable, base, tail and profile) had zero verified page residency before each process launch. Each continuation matched its control exactly.
+
+| Question | Read-ahead | First text (s) | First 32 tok/s | First 128 tok/s | P95 (ms) | Launch to token 128 (s) | Sustained tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Repeat | Off | 8.61 | 8.35 | 9.85 | 135.5 | 21.51 | 35.75 |
+| Repeat | 4 steps | 8.59 | 10.01 | 10.61 | 111.4 | 20.56 | 35.69 |
+| Changed | Off | 8.99 | 7.17 | 9.32 | 193.3 | 22.67 | 32.38 |
+| Changed | 4 steps | 8.82 | 8.98 | 10.05 | 133.6 | 21.46 | 32.37 |
+
+The changed-question control included a 590 ms pause. The other changed pair improved from 9.91 to 10.03 tok/s for the first 128. Only 46 of the training hints matched the same first-use step on the changed sequence. The repeat matched 1,494–1,506. These small samples leave uncertainty about the gain on new prompts. A two-step probe reached 10.74 tok/s for the repeat and 9.75 for the change. The local launcher uses four steps.
+
+The ten long runs, including two-step probes, reached first text in 8.20–9.28 s and sustained at least 32.33 tok/s. Three exact short restarts took 4.49–5.59 s. Sampled free VRAM fell to 333 MiB. Earlier trials with uncertain desktop activity included 10.11 and 10.62 s first-text times at the same four-step settings. The initial training restart with the smaller 18-slot cache took 17.96 s, including 12.06 s in model loading before the predictor ran. The final session measures a trained profile. It does not establish a guaranteed restart bound or isolate WebGL as the cause of earlier delays.
