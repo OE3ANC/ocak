@@ -163,6 +163,8 @@ pub(super) struct Chunk {
 
 pub(super) enum Source<'a> {
     Demand(&'a [u32]),
+    #[cfg(unix)]
+    Hot(&'a [u32], usize, &'a super::project::hot::Hot),
     Ready(&'a Chunk),
 }
 
@@ -170,6 +172,8 @@ impl Source<'_> {
     fn ids(&self) -> &[u32] {
         match self {
             Self::Demand(ids) => ids,
+            #[cfg(unix)]
+            Self::Hot(ids, ..) => ids,
             Self::Ready(c) => &c.ids,
         }
     }
@@ -184,6 +188,11 @@ impl Source<'_> {
         consume: impl FnOnce(&[u8]) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         match self {
+            #[cfg(unix)]
+            Self::Hot(_, il, h) => match h.get(*il, id, k, len) {
+                Some(bytes) => consume(bytes),
+                None => read(g, w, id as u64 * len as u64, len, consume),
+            },
             Self::Demand(_) => read(g, w, id as u64 * len as u64, len, consume),
             Self::Ready(c) => {
                 // A foreground request may have installed some of this chunk

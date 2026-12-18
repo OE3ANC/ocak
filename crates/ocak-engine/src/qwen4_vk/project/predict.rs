@@ -16,6 +16,7 @@ const PROMPT: u8 = 255;
 const MAX_SLICE: usize = 16 << 20;
 
 pub(in crate::qwen4_vk) struct Predictor {
+    pub(in crate::qwen4_vk) hot: Option<super::hot::Hot>,
     file: Project,
     prefix: Vec<u32>,
     // Flat layer-major layout, one byte per expert. Zero means unseen.
@@ -79,6 +80,7 @@ impl Predictor {
             eprintln!("[q4-predict] ahead={ahead} hints={}", plan.iter().map(Vec::len).sum::<usize>());
         }
         Some(Self {
+            hot: super::hot::Hot::open(&file, tokens, n, size, stride, exec.cpu.weights().0, trace),
             file,
             prefix: tokens[..n].to_vec(),
             observed: vec![0; size],
@@ -96,6 +98,9 @@ impl Predictor {
 
     pub(in crate::qwen4_vk) fn record(&mut self, layer: usize, ids: &[u32]) {
         let start = layer * self.stride;
+        if let Some(h) = &mut self.hot {
+            h.record(start, ids, self.step);
+        }
         observe(&mut self.observed[start..start + self.stride], ids, self.step);
     }
 
@@ -107,7 +112,10 @@ impl Predictor {
         self.step >= STEPS
     }
 
-    pub(in crate::qwen4_vk) fn save(&self) {
+    pub(in crate::qwen4_vk) fn save(&self, g: &GgufFile, w: &[Layer]) {
+        if let Some(h) = &self.hot {
+            h.save(g, w, &self.prefix);
+        }
         if let Err(e) = self.file.store(&self.prefix, &self.observed) {
             eprintln!("ocak: unable to save project routing hints: {e}");
         }
@@ -123,6 +131,9 @@ impl Predictor {
             let at = self.next;
             self.next += 1;
             for &(il, id) in &self.plan[at] {
+                if self.hot.as_ref().is_some_and(|h| h.ready(il, id)) {
+                    continue;
+                }
                 let Some(e) = &layers[il].exp else { continue };
                 if !e.missing.as_ref().is_some_and(|mask| mask.get(id) == Some(&true)) {
                     continue;

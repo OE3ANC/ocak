@@ -1,5 +1,6 @@
 //! Private, single-project, text-only snapshot for aligned Qwen4 Vulkan prefixes.
 //! The optional assistant-boundary extension also carries any unfinished indexer group.
+pub(super) mod hot;
 pub(super) mod predict;
 use super::{be, Buffer, EngineError, Executor, GMixer, Qwen4VkExec};
 use rayon::prelude::*;
@@ -92,6 +93,18 @@ impl Project {
     }
 
     fn store(&self, tokens: &[u32], body: &[u8]) -> io::Result<()> {
+        self.atomic_write(|f| {
+            f.write_all(MAGIC)?;
+            f.write_all(&(tokens.len() as u64).to_le_bytes())?;
+            f.write_all(&self.key)?;
+            f.write_all(&Sha256::digest(bytemuck::cast_slice(tokens)))?;
+            f.write_all(&checksum(body))?;
+            f.write_all(body)?;
+            Ok(())
+        })
+    }
+
+    fn atomic_write(&self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
         let dir = self.file.parent().unwrap();
         private_dir(dir)?;
         let tmp = dir.join(format!(
@@ -104,12 +117,7 @@ impl Project {
         ));
         let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         let result = (|| {
-            f.write_all(MAGIC)?;
-            f.write_all(&(tokens.len() as u64).to_le_bytes())?;
-            f.write_all(&self.key)?;
-            f.write_all(&Sha256::digest(bytemuck::cast_slice(tokens)))?;
-            f.write_all(&checksum(body))?;
-            f.write_all(body)?;
+            write(&mut f)?;
             f.sync_all()?;
             fs::rename(&tmp, &self.file)?;
             File::open(dir)?.sync_all()

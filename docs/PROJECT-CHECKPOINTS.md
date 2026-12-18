@@ -252,3 +252,37 @@ After closing a competing WebGL workload, we ran two cold pairs in opposite orde
 The changed-question control included a 590 ms pause. The other changed pair improved from 9.91 to 10.03 tok/s for the first 128. Only 46 of the training hints matched the same first-use step on the changed sequence. The repeat matched 1,494–1,506. These small samples leave uncertainty about the gain on new prompts. A two-step probe reached 10.74 tok/s for the repeat and 9.75 for the change. The local launcher uses four steps.
 
 The ten long runs, including two-step probes, reached first text in 8.20–9.28 s and sustained at least 32.33 tok/s. Three exact short restarts took 4.49–5.59 s. Sampled free VRAM fell to 333 MiB. Earlier trials with uncertain desktop activity included 10.11 and 10.62 s first-text times at the same four-step settings. The initial training restart with the smaller 18-slot cache took 17.96 s, including 12.06 s in model loading before the predictor ran. The final session measures a trained profile. It does not establish a guaranteed restart bound or isolate WebGL as the cause of earlier delays.
+
+### Optional persistent hot weights (Unix, Qwen4 Vulkan)
+
+Use the adaptive predictor settings above, including a private project directory, lazy experts and four prediction steps. Keep the executable, model shards, aligned prompt prefix and pack size unchanged. The feature is off by default. Choose a mode with `OCAK_QWEN4_HOT` when starting the server.
+
+1. Create a base checkpoint with a long prompt. Allow at least 129 generated tokens on each subsequent training request that restores the base.
+2. Use `learn` to accumulate scores across representative restarts. Each observed prompt route adds 8 points. Routes in decode steps 1–16 add 4, steps 17–64 add 2 and steps 65–128 add 1. Scores saturate at 255 and lose a quarter, rounded down, before each training request. Only layers still reporting deferred routes contribute.
+3. Use `build` for the final training restart. At decode step 128 it saves the updated scores and synchronously packs the highest scoring experts from GGUF. Allow time for the write and fsync. This can cause a pause during training.
+4. Use `read` on normal restarts. Six workers verify each expert's gate, up and down weights before publishing them. Missing or late weights follow the normal demand path. The predictor skips speculative reads for available weights. The executor releases the pack at step 128 or when the predictor is dropped. Set `OCAK_QWEN4_TIMINGS=1` to see the pack size and bytes used by foreground requests, including prompt processing.
+
+`OCAK_QWEN4_HOT_MB` sets the file budget in MiB (default 1024, range 1–2048). Allow approximately that much additional host RAM and twice the disk budget during replacement. The private directory contains unencrypted model weights in `project-hot.q4` and route scores in `project-heat.q4`. Keep both local. Writes replace files atomically. Updating the scores invalidates an older pack when the digest changes. Rebuild after further learning. The pack header binds the model, binary, prefix, scores and budget. Each expert checksum also covers its layer and ID. This detects accidental damage. Only use a trusted directory.
+
+With the same adaptive launch environment, run `python3 ci/hot_bench.py --server /path/to/ocakd --models /path/to/models --out /new/private/results` on Linux. It uses a fresh checkpoint, two training prompts and eight cold processes. It restores identical predictor hints before each measured run. Compare generated answers for each question across modes. Open-ended streams have no scoring oracle. Rates require one content event per token.
+
+#### RX 6750 XT, Q4_K_XL, 65,536 restored tokens
+
+We measured two cold starts per mode and question in opposite orders, 16 measured processes in total. The executable and both shards, base and tail, predictor profile, scores and pack all had zero verified page residency before launch. The initial Rust fixture took 245.25 s to first text. Both modes used four-step prediction with the same frozen profile per configuration. The training questions used addition and XOR. The measured questions requested Rust rotations and translation of x86 rotations to C. All paired 512-token answers matched after stripping surrounding whitespace. This checks consistency, not program correctness.
+
+Medians below use launch to first text, 127 gaps for the first 128 tokens and 255 gaps for the final 256. P95 is the first window's inter-token gap in milliseconds. T128 includes process launch.
+
+| Prompt | Mode | First text s | First 128 tok/s | P95 ms | T128 s | Sustained tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| Rust | Predictor | 12.70 | 25.89 | 46.9 | 17.61 | 26.39 |
+| Rust | Pack | 12.55 | 26.00 | 47.1 | 17.43 | 26.40 |
+| x86 | Predictor | 12.50 | 29.18 | 46.1 | 16.85 | 26.09 |
+| x86 | Pack | 12.56 | 29.22 | 46.0 | 16.90 | 26.15 |
+| Compact Rust | Predictor | 9.26 | 9.35 | 138.0 | 22.85 | 28.02 |
+| Compact Rust | Pack | 9.41 | 9.45 | 134.2 | 22.84 | 28.00 |
+| Compact x86 | Predictor | 8.62 | 9.83 | 121.7 | 21.54 | 27.45 |
+| Compact x86 | Pack | 8.53 | 9.77 | 121.7 | 21.53 | 27.50 |
+
+The first configuration used 14,400 MiB GTT and 21 slots per host layer. Its 38 and 46 uncached tokens produced batches of 33 and 41 before the final five tokens. At 32 or more, the loader fills all missing experts in the affected layers. This moved 20.8 GB into prefill, leaving little deferred routing to learn from. The resulting 140.5 MiB pack served about 70–75 MiB per run.
+
+The second configuration used `--compact`, 14,900 MiB GTT and 28 slots. Both questions left 29 tokens to process. The 516-expert file served 886–897 MiB including prefill. The two configurations differ in both prompt and placement. Only compare modes within each configuration. Background loading finished by step 254. Three of four compact pack runs beat 10 s, with a worst case of 10.016 s. No measured run sustained 32 tok/s. The small samples show no compelling advantage over the existing predictor. Leave packing off by default.

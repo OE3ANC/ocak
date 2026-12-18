@@ -108,10 +108,14 @@ def request(args, name, messages, expected, run, *, decode_tokens=0):
     if decode_tokens:
         # Content events can carry multiple tokens. Only report token-window rates
         # when this numeric stream yielded exactly one event per generated token.
-        correct = bool(text) and expected.startswith(text) and timings['predicted_n'] == decode_tokens
+        correct = expected is not None and bool(text) and expected.startswith(text) and timings['predicted_n'] == decode_tokens
         extra['marks'] = marks
         extra.update(stream_metrics(marks, decode_tokens))
-        expected = expected[:len(text)]
+        if expected is None:
+            # Open-ended code generation. Check completion separately from semantics.
+            correct = None
+        else:
+            expected = expected[:len(text)]
     print(json.dumps(dict(case=name, run=run, sha256=hashlib.sha256(data).hexdigest(),
                           ttft=first, seconds=time.monotonic()-start, answer=text.strip(),
                           expected=expected, correct=correct, **extra, **timings)), flush=True)

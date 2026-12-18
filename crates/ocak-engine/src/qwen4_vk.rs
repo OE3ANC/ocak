@@ -2527,6 +2527,12 @@ impl Qwen4VkExec {
                     &self.gguf,
                     exp,
                     [&f.gate_exps, &f.up_exps, &f.down_exps],
+                    #[cfg(unix)]
+                    match self.predictor.as_ref().and_then(|p| p.hot.as_ref()) {
+                        Some(h) => deferred::Source::Hot(&ids, il, h),
+                        None => deferred::Source::Demand(&ids),
+                    },
+                    #[cfg(not(unix))]
                     deferred::Source::Demand(&ids),
                 )?;
                 rec = ctx.try_begin().map_err(be)?;
@@ -2789,7 +2795,7 @@ impl Executor for Qwen4VkExec {
         #[cfg(unix)]
         if let Some(pred) = &mut self.predictor {
             if pred.done() {
-                pred.save();
+                pred.save(&self.gguf, self.cpu.weights().0);
                 self.predictor = None;
             } else {
                 pred.prefetch(&self.gguf, self.cpu.weights().0, &self.layers);

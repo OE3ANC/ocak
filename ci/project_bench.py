@@ -49,7 +49,7 @@ def cold_files(args):
     if not shards:
         shards = [args.models / (args.model + '.gguf')]
     files = shards + [args.out / 'cache/project.q4', args.server]
-    for name in ('project-tail.q4', 'project-routes.q4'):
+    for name in ('project-tail.q4', 'project-routes.q4', 'project-heat.q4', 'project-hot.q4'):
         companion = args.out / 'cache' / name
         if companion.exists():
             files.append(companion)
@@ -64,7 +64,7 @@ def cold_files(args):
     return dict(zip((p.name for p in files), resident))
 
 
-def launch(args, trial, tasks):
+def launch(args, trial, tasks, *, initial_only=False):
     env = dict(os.environ, OCAK_QWEN4_PROJECT_DIR=str(args.out.resolve() / 'cache'),
                OCAK_QWEN4_CHECKPOINT_MB='512', OCAK_QWEN4_TIMINGS='1',
                OCAK_QWEN4_SHORT_PREFILL='1', OCAK_DISABLE_MTP='1', OCAK_PROMPT_LOOKUP='0')
@@ -88,12 +88,14 @@ def launch(args, trial, tasks):
             ready = time.monotonic() - start
             if tasks is None:
                 tasks = workload(args)
+                if initial_only:
+                    tasks = tasks[:1]
             for name, messages, expected in tasks:
                 buf = io.StringIO()
                 sent = time.monotonic()
                 with contextlib.redirect_stdout(buf):
                     request(args, name, messages, expected, trial,
-                            decode_tokens=args.decode_tokens if name == 'decode' else 0)
+                            decode_tokens=args.decode_tokens if name in ('decode', 'coding', 'reverse') else 0)
                 row = json.loads(buf.getvalue())
                 row.update(pid=p.pid, ready_s=ready, launch_to_text_s=sent-start+row['ttft'])
                 try:
