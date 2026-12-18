@@ -2480,6 +2480,17 @@ impl Qwen4VkExec {
     }
 }
 
+fn short_tail(pb: usize, total: usize) -> bool {
+    (2..32).contains(&(total % pb))
+}
+
+fn short_width(pb: usize, slots: Option<usize>, used: usize) -> usize {
+    match slots {
+        Some(n) if used > 0 && n >= used => pb.min(4).min(n.min(crate::expert_cache::MAX_IDS) / used),
+        _ => pb,
+    }
+}
+
 impl Executor for Qwen4VkExec {
     fn kv_capacity(&self) -> Option<usize> {
         Some(self.cap)
@@ -2529,11 +2540,25 @@ impl Executor for Qwen4VkExec {
             }
             return Ok(());
         }
+        // A short continuation can exceed the routed-ID cache limit while still being
+        // too small for grouped host matmuls. Keep these rows on the cached decode path.
+        let width = if short_tail(self.pb, tokens.len()) && std::env::var("OCAK_QWEN4_SHORT_PREFILL").is_ok_and(|v| v == "1") {
+            let slots = self
+                .layers
+                .iter()
+                .filter_map(|l| l.exp.as_ref()?.cache.as_ref().map(|c| c.slots as usize))
+                .min();
+            short_width(self.pb, slots, self.cpu.n_expert_used().1)
+        } else {
+            self.pb
+        };
         let trace = std::env::var_os("OCAK_QWEN4_TIMINGS").is_some();
         let start = std::time::Instant::now();
         let mut at = 0;
         while at < tokens.len() {
-            let end = (at + self.pb).min(tokens.len());
+            // Full blocks still use grouped prefill. Only split the final short suffix.
+            let step = if tokens.len() - at >= self.pb { self.pb } else { width };
+            let end = (at + step).min(tokens.len());
             let last = end == tokens.len();
             self.want_h = last && out.hidden && out.logits;
             let r = self.run(&tokens[at..end], pos0 + at, last && out.logits);
@@ -2543,9 +2568,8 @@ impl Executor for Qwen4VkExec {
         }
         if trace {
             eprintln!(
-                "[q4-ms] forward pos={pos0} tokens={} width={} ms={:.3}",
+                "[q4-ms] forward pos={pos0} tokens={} tail_width={width} ms={:.3}",
                 tokens.len(),
-                self.pb,
                 start.elapsed().as_secs_f64() * 1000.
             );
         }
@@ -2765,26 +2789,35 @@ impl Executor for Qwen4VkExec {
         let (toks, _) = self.cpu.cpu_snapshot();
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
-        let mut hist = vec![0f32; if self.ple_layer.is_some() { hl * streams * n } else { 0 }];
-        if !hist.is_empty() {
-            self.ctx
-                .download(&self.b.ple_hist, 0, bytemuck::cast_slice_mut(&mut hist))
-                .map_err(be)?;
+        let hist_len = if self.ple_layer.is_some() { hl * streams * n } else { 0 };
+        // Preserve the wire format but build the whole snapshot once. These state buffers
+        // normally fit into the staging area together; finish_and_read handles larger models too.
+        let mut parts = Vec::new();
+        if hist_len > 0 {
+            parts.push((&self.b.ple_hist, hist_len * 4));
         }
-        let mut out = Vec::new();
-        out.extend_from_slice(&(toks.len() as u64).to_le_bytes());
-        out.extend_from_slice(bytemuck::cast_slice(&toks));
-        out.extend_from_slice(&(hist.len() as u64).to_le_bytes());
-        out.extend_from_slice(bytemuck::cast_slice(&hist));
-        for l in &self.layers {
-            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+        for layer in &self.layers {
+            if let GMixer::Linear { conv_state, ssm_state, .. } = &layer.mixer {
                 for st in [conv_state, ssm_state] {
-                    let at = out.len();
-                    out.resize(at + st.size() as usize, 0u8);
-                    self.ctx.download(st, 0, &mut out[at..]).map_err(be)?;
+                    parts.push((st, st.size() as usize));
                 }
             }
         }
+        let bytes = parts.iter().map(|(_, size)| *size).sum::<usize>();
+        let mut out = Vec::with_capacity(16 + toks.len() * 4 + bytes);
+        out.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&toks));
+        out.extend_from_slice(&(hist_len as u64).to_le_bytes());
+        let header = out.len();
+        out.resize(header + bytes, 0);
+        let mut tail = &mut out[header..];
+        let mut reads = Vec::with_capacity(parts.len());
+        for (src, len) in parts {
+            let (dst, rest) = tail.split_at_mut(len);
+            reads.push((src, 0, dst));
+            tail = rest;
+        }
+        self.ctx.try_begin().map_err(be)?.finish_and_read(&mut reads).map_err(be)?;
         Ok(Some(out))
     }
 
@@ -2809,10 +2842,7 @@ impl Executor for Qwen4VkExec {
         if data.len() < at + n_hist * 4 {
             return Ok(false);
         }
-        let hist: Vec<f32> = data[at..at + n_hist * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let hist = &data[at..at + n_hist * 4];
         at += n_hist * 4;
         // Check the device-state size before touching anything.
         let need: usize = self
@@ -2830,14 +2860,16 @@ impl Executor for Qwen4VkExec {
             if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
                 for st in [conv_state, ssm_state] {
                     let sz = st.size() as usize;
-                    self.ctx.upload(st, 0, &data[at..at + sz]).map_err(be)?;
+                    self.ctx.upload_async(st, 0, &data[at..at + sz]).map_err(be)?;
                     at += sz;
                 }
             }
         }
         if !hist.is_empty() {
-            self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be)?;
+            self.ctx.upload_async(&self.b.ple_hist, 0, hist).map_err(be)?;
         }
+        // Overlap copies across two staging slots and drain both before resuming.
+        self.ctx.upload_flush();
         self.cpu.cpu_restore(toks, &[]);
         Ok(true)
     }
@@ -2854,7 +2886,28 @@ impl Executor for Qwen4VkExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::exec::{Executor, Out};
+
+    #[test]
+    fn short_tail_preserves_grouped_prefill() {
+        for n in [0, 1, 32, 512, 513, 544, 1024] {
+            assert!(!short_tail(512, n));
+        }
+        for n in [2, 5, 23, 31, 522, 542, 1055] {
+            assert!(short_tail(512, n));
+        }
+    }
+
+    #[test]
+    fn short_prefill_fits_expert_slots() {
+        assert_eq!(short_width(512, Some(16), 8), 2);
+        assert_eq!(short_width(512, Some(31), 8), 3);
+        assert_eq!(short_width(512, Some(128), 8), 4);
+        assert_eq!(short_width(512, Some(7), 8), 512);
+        assert_eq!(short_width(512, None, 8), 512);
+        assert_eq!(short_width(512, Some(16), 0), 512);
+    }
 
     fn model() -> Option<Arc<GgufFile>> {
         let p = std::env::var("OCAK_QWEN4_TEST_MODEL").ok()?;
