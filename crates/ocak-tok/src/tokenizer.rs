@@ -222,6 +222,7 @@ impl Tokenizer {
                 eog.insert(id as u32);
             }
         }
+        let is_harmony = tok_to_id.contains_key("<|return|>") && tok_to_id.contains_key("<|channel|>");
         for txt in [
             "</s>",
             "<|im_end|>",
@@ -231,8 +232,20 @@ impl Tokenizer {
             "<turn|>",
             "<|tool_response>",
         ] {
+            // In OpenAI Harmony (gpt-oss), `<|end|>` closes a channel (e.g. `analysis` before `final`),
+            // NOT end-of-generation; `<|return|>` and `<|call|>` are the EOG tokens.
+            if is_harmony && txt == "<|end|>" {
+                continue;
+            }
             if let Some(&id) = tok_to_id.get(txt) {
                 eog.insert(id);
+            }
+        }
+        if is_harmony {
+            for txt in ["<|return|>", "<|call|>"] {
+                if let Some(&id) = tok_to_id.get(txt) {
+                    eog.insert(id);
+                }
             }
         }
 
@@ -250,6 +263,8 @@ impl Tokenizer {
             || pre == "llama-v3"
             || pre.contains("llama-bpe")
             || pre == "dbrx"
+            || pre == "glm4"
+            || pre == "chatglm-bpe"
             || pre.contains("minicpm")
             || pre.contains("inkling")
             || pre.contains("lfm");
@@ -856,6 +871,13 @@ impl Tokenizer {
                     | "<|message_model|>"
                     | "<|end_message|>"
                     | "<|content_invoke_tool_json|>"
+                    | "<|start|>"
+                    | "<|message|>"
+                    | "<|eom|>"
+                    | "<|channel|>"
+                    | "<|constrain|>"
+                    | "<|end|>"
+                    | "<|call|>"
             ) {
                 out.extend_from_slice(tok.as_bytes());
             }

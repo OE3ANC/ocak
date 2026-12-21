@@ -27,6 +27,7 @@ pub(crate) fn qmmt_index(ty: WType) -> usize {
         WType::PTQ1_0 => 20,
         WType::Q5_0 => 21,
         WType::Q5_1 => 22,
+        WType::MXFP4 => 23,
     }
 }
 
@@ -50,18 +51,12 @@ pub(crate) fn qmmq_index(ty: WType) -> Option<usize> {
         WType::IQ1M => Some(14),
         WType::NVFP4 => Some(15),
         WType::PTQ1_0 => Some(16),
-        _ => None,
-    }
-}
-
-/// Formats with an integer-dot small-batch matvec (`Pipelines::qmvq`): every `qmmq_index`
-/// format, then Q5_0 and Q4_0 (decode only; their prefill stays on the tiled float kernel).
-pub(crate) fn qmvq_index(ty: WType) -> Option<usize> {
-    qmmq_index(ty).or(match ty {
         WType::Q5_0 => Some(17),
         WType::Q4_0 => Some(18),
+        WType::Q5_1 => Some(19),
+        WType::MXFP4 => Some(20),
         _ => None,
-    })
+    }
 }
 
 /// Integer-dot prefill matmuls are on unless OCAK_MMQ=0.
@@ -78,10 +73,35 @@ pub(crate) fn mmq_enabled() -> bool {
     *V.get_or_init(|| std::env::var("OCAK_MMQ").map_or(true, |v| v != "0"))
 }
 
+static QMV_INT8_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Scoped override for `qmv_int8_enabled()` (for tests that need f32 decode activations even after
+/// earlier tests in the same process have initialized the `OCAK_QMV_INT8` cache). Restores the
+/// previous state on drop.
+pub struct QmvInt8Guard(u8);
+
+impl Drop for QmvInt8Guard {
+    fn drop(&mut self) {
+        QMV_INT8_OVERRIDE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Temporarily override `qmv_int8_enabled()` until the returned guard is dropped.
+pub fn override_qmv_int8(enabled: bool) -> QmvInt8Guard {
+    let prev = QMV_INT8_OVERRIDE.swap(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    QmvInt8Guard(prev)
+}
+
 /// Integer-dot decode matvec (qmv_q8.comp) unless OCAK_QMV_INT8=0.
 pub(crate) fn qmv_int8_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QMV_INT8").map_or(true, |v| v != "0"))
+    match QMV_INT8_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *V.get_or_init(|| std::env::var("OCAK_QMV_INT8").map_or(true, |v| v != "0"))
+        }
+    }
 }
 
 /// Device scratch for int8-quantized activations (bump-allocated per recording).
@@ -103,6 +123,8 @@ pub(crate) const QMMQ_BN: u32 = 256;
 pub(crate) const QMMG_BN: u32 = 32;
 /// Tokens per workgroup in mla_attn_prefill.comp (its TOKS).
 pub(crate) const MLA_PREFILL_TOKS: u32 = 2;
+/// Query tokens per workgroup in mla_mha_prefill.comp (its R).
+pub(crate) const MLA_MHA_ROWS: u32 = 64;
 
 /// Column tile of the grouped integer-dot kernel (qmm_q8.comp -DGROUPED: TN = 4).
 pub(crate) const QMMQG_BN: u32 = 64;
@@ -175,8 +197,8 @@ pub(crate) fn use_qmm_tn16(vendor_id: u32, device_name: &str) -> bool {
     .any(|p| up.contains(p))
 }
 
-/// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 32).
+/// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
 pub(crate) fn qmmt_min_batch() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(32))
+    *V.get_or_init(|| std::env::var("OCAK_QMMT_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(9))
 }

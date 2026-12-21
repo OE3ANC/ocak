@@ -132,7 +132,7 @@ impl<'a> Recorder<'a> {
             x_stride,
         ];
         let gx = m.div_ceil(4);
-        // Integer-dot path (Q4_K / Q6_K / IQ4_XS / IQ3_S / IQ3_XXS / IQ2_XS): one shared activation row (gate/up) or one row per slot (down), quantized once.
+        // Integer-dot path (K-quants, IQ formats, Q8_0; NVFP4 keeps its hand-written id shader, faster for `down`): one shared activation row (gate/up) or one row per slot (down), quantized once.
         let qi = match ty {
             WType::Q4K => Some((0usize, m.div_ceil(4))),
             WType::Q6K => Some((1, m.div_ceil(4))),
@@ -140,9 +140,24 @@ impl<'a> Recorder<'a> {
             WType::IQ3S => Some((3, m.div_ceil(16))),
             WType::IQ3XXS => Some((4, m.div_ceil(16))),
             WType::IQ2XS => Some((5, m.div_ceil(16))),
+            WType::Q8_0 => Some((6, m.div_ceil(4))),
+            WType::Q5K => Some((7, m.div_ceil(4))),
+            WType::Q2K => Some((8, m.div_ceil(4))),
+            WType::Q3K => Some((9, m.div_ceil(4))),
+            WType::IQ2XXS => Some((10, m.div_ceil(16))),
+            WType::IQ2S => Some((11, m.div_ceil(16))),
+            WType::IQ1S => Some((12, m.div_ceil(16))),
+            WType::IQ1M => Some((13, m.div_ceil(16))),
+            WType::IQ4NL => Some((14, m.div_ceil(16))),
+            WType::MXFP4 => Some((15, m.div_ceil(4))),
             _ => None,
         };
-        if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 32 && k.is_multiple_of(256)) {
+        let k_ok = if matches!(ty, WType::Q8_0 | WType::IQ4NL | WType::MXFP4) {
+            k.is_multiple_of(32)
+        } else {
+            k.is_multiple_of(256)
+        };
+        if let (Some((qi, gx_qi)), true) = (qi, qmv_int8_enabled() && count <= 32 && k_ok && (x_stride == 0 || x_stride == k)) {
             let per_slot = x_stride != 0;
             let rows = if per_slot { count } else { 1 };
             if let (true, Some(q_off)) = (off_u32(slice_bytes).is_multiple_of(4), self.quantize_q8(x, x_off, k, rows)) {
@@ -260,7 +275,7 @@ impl<'a> Recorder<'a> {
         n_expert: u32,
         n_slots: u32,
     ) {
-        assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 32);
+        assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 128);
         let pc = [n_used, n_expert, n_slots, id_off];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_cache_resolve,

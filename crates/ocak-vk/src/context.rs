@@ -61,6 +61,10 @@ pub struct VkContext {
     /// them (cleared by `drain_async`). Never set while a `Recorder` holds `exec`.
     pub(crate) async_pending: AtomicBool,
     pub(crate) ts_period_ns: f64,
+    /// Async copy queue (`copy_async`), when the device has a second compute queue family.
+    pub(crate) copyq: Option<crate::copyq::CopyQueue>,
+    /// Queue families sharing every user buffer (main + copy queue), empty without a copy queue.
+    pub(crate) share_families: Vec<u32>,
 }
 
 pub(crate) const MIXED_DOT_EXT: &CStr = c"VK_VALVE_shader_mixed_float_dot_product";
@@ -217,12 +221,17 @@ pub(crate) fn attn_split_chunk(n_t: u32) -> u32 {
 }
 
 /// Layout of the paged KV cache (`OCAK_KV_QUANT`): `q8` (default) stores K and V as 8-bit blocks, `k8v4` keeps K 8-bit
-/// and stores V as 4-bit blocks, `q4` stores both 4-bit.
+/// and stores V as 4-bit blocks, `q4` stores both 4-bit, `hq4` applies a normalized Walsh-Hadamard rotation per head
+/// to K and V before 4-bit quantization (same 1.8x VRAM savings as `q4` with 2.5-3.0x lower KL), and `hk8v4` rotates
+/// V before 4-bit quantization while keeping K 8-bit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KvMode {
     Q8,
     K8V4,
+    HK8V4,
     Q4,
+    HQ4,
+    HK4V2,
 }
 
 /// The KV layout. Read once; it picks the KV shaders at context creation and sizes every KV buffer, so it cannot
@@ -233,29 +242,56 @@ pub fn kv_mode() -> KvMode {
         || match std::env::var("OCAK_KV_QUANT").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("q8") => KvMode::Q8,
             Some("q4") => KvMode::Q4,
+            Some("hq4") => KvMode::HQ4,
+            Some("hk4v2") => KvMode::HK4V2,
             Some("k8v4") => KvMode::K8V4,
+            Some("hk8v4") => KvMode::HK8V4,
             Some(other) => {
-                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4 or q4; using q8");
+                eprintln!("ocak: OCAK_KV_QUANT={other} is not q8, k8v4, hk8v4, q4, hq4 or hk4v2; using q8");
                 KvMode::Q8
             }
         },
     )
 }
 
-/// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), or 4 words of 8
-/// nibbles + 1 scale (Q4).
+fn hadamard_block_for(head_dim: u32) -> Option<u32> {
+    if head_dim.is_power_of_two() && (32..=1024).contains(&head_dim) {
+        Some(head_dim)
+    } else if head_dim.is_multiple_of(32) {
+        Some(32)
+    } else {
+        None
+    }
+}
+
+/// Hadamard rotation block size for the K/Q plane (`OCAK_KV_QUANT=hq4` or `hk4v2`).
+pub fn kv_hadamard_k_bs(head_dim: u32) -> Option<u32> {
+    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK4V2)
+        .then(|| hadamard_block_for(head_dim))
+        .flatten()
+}
+
+/// Hadamard rotation block size for the V/output plane (`OCAK_KV_QUANT=hq4`, `hk8v4`, or `hk4v2`).
+pub fn kv_hadamard_v_bs(head_dim: u32) -> Option<u32> {
+    matches!(kv_mode(), KvMode::HQ4 | KvMode::HK8V4 | KvMode::HK4V2)
+        .then(|| hadamard_block_for(head_dim))
+        .flatten()
+}
+
+/// u32 words per 32-value block of the K plane / the V plane: 8 int8 data words + 1 f32 scale (Q8), 4 words of 8
+/// nibbles + 1 scale (Q4 / HQ4), or 2 words of 16 2-bit codes + 1 scale (HK4V2 V plane).
 pub fn kv_k_words() -> u32 {
-    if kv_mode() == KvMode::Q4 {
+    if matches!(kv_mode(), KvMode::Q4 | KvMode::HQ4 | KvMode::HK4V2) {
         5
     } else {
         9
     }
 }
 pub fn kv_v_words() -> u32 {
-    if kv_mode() == KvMode::Q8 {
-        9
-    } else {
-        5
+    match kv_mode() {
+        KvMode::Q8 => 9,
+        KvMode::HK4V2 => 3,
+        _ => 5,
     }
 }
 
@@ -311,6 +347,9 @@ pub struct VkDeviceInfo {
     pub vendor_id: u32,
     pub subgroup_size: u32,
     pub vram_bytes: u64,
+    /// Device-local memory still free for this process (`VK_EXT_memory_budget`: heap budget minus heap usage of the
+    /// largest device-local heap), when the driver reports it.
+    pub vram_free: Option<u64>,
     pub discrete: bool,
 }
 
@@ -372,6 +411,28 @@ struct EligibleDev {
     info: VkDeviceInfo,
 }
 
+/// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
+/// only has to be supported, not enabled). `None` without the extension or a budget.
+unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+    let exts = instance.enumerate_device_extension_properties(pd).ok()?;
+    if !exts
+        .iter()
+        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::memory_budget::NAME)
+    {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    instance.get_physical_device_memory_properties2(pd, &mut mp2);
+    let mp = mp2.memory_properties;
+    let (i, _) = mp.memory_heaps[..mp.memory_heap_count as usize]
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .max_by_key(|(_, h)| h.size)?;
+    (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+}
+
 unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
     let devs = instance.enumerate_physical_devices()?;
     let mut eligible = Vec::new();
@@ -421,6 +482,7 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
             .map(|h| h.size)
             .max()
             .unwrap_or(0);
+        let vram_free = device_local_free(instance, pd);
         let index = eligible.len();
         eligible.push(EligibleDev {
             pd,
@@ -431,6 +493,7 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
                 vendor_id: props.vendor_id,
                 subgroup_size: sg.subgroup_size,
                 vram_bytes: vram,
+                vram_free,
                 discrete: props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
             },
         });
@@ -565,7 +628,7 @@ impl VkContext {
             // default reports 32) get every pipeline pinned to 32. Where 32 is merely allowed,
             // only the int8 prefill matmuls are pinned: wave32 measured faster for them
             // (+3-10% prefill) and slower for the decode matvecs (-10-19% per kernel).
-            let (sg_min_below_32, sg32_allowed) = {
+            let (sg_min_below_32, sg32_allowed, sg16_allowed) = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
                 instance.get_physical_device_properties2(phys, &mut props2);
@@ -576,7 +639,11 @@ impl VkContext {
                     && p13.min_subgroup_size <= 32
                     && p13.max_subgroup_size >= 32
                     && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-                (p13.min_subgroup_size < 32, allowed)
+                let allowed16 = f13.subgroup_size_control != 0
+                    && p13.min_subgroup_size <= 16
+                    && p13.max_subgroup_size >= 16
+                    && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+                (p13.min_subgroup_size < 32, allowed, allowed16)
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
                 (true, true) => Sg32Policy::All,
@@ -587,16 +654,46 @@ impl VkContext {
                 }
                 (false, false) => Sg32Policy::None,
             };
+            // `OCAK_VK_DELTANET_SG16=1`: DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the
+            // driver allows it (an idea for Intel Xe, where SIMD32 runs out of registers in them; untested there).
+            let dn16 = !light && std::env::var("OCAK_VK_DELTANET_SG16").is_ok_and(|v| v == "1");
+            let dn16_pin = dn16 && sg16_allowed;
+            if dn16 {
+                eprintln!(
+                    "ocak: DeltaNet kernels use 16-lane clusters{}",
+                    if dn16_pin {
+                        ", pinned to 16-lane subgroups"
+                    } else {
+                        " (this device cannot pin subgroups to 16 lanes; they run at its native width)"
+                    }
+                );
+            }
             let prio = [1.0f32];
-            let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            let has_timeline = {
+                let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+                instance.get_physical_device_features2(phys, &mut f2);
+                f12.timeline_semaphore != 0
+            };
+            // Integrated GPUs stage from RAM into RAM: a second staging set there only costs shared memory.
+            let copy_family = if has_timeline && chosen.info.discrete {
+                crate::copyq::pick_copy_family(&instance.get_physical_device_queue_family_properties(phys), qf)
+            } else {
+                None
+            };
+            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            if let Some(cf) = copy_family {
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(cf).queue_priorities(&prio));
+            }
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
-                .shader_float16(true);
+                .shader_float16(true)
+                .timeline_semaphore(copy_family.is_some());
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
@@ -617,6 +714,14 @@ impl VkContext {
                 None
             };
             let queue = device.get_device_queue(qf, 0);
+            let copyq = match copy_family {
+                Some(cf) => Some(crate::copyq::CopyQueue::new(&device, cf)?),
+                None => None,
+            };
+            let share_families = match &copyq {
+                Some(c) => vec![qf, c.family],
+                None => Vec::new(),
+            };
 
             // Persistent pipeline cache (keyed by the driver's cache UUID): skips shader recompilation on
             // drivers without their own disk cache. The driver validates the blob header, so stale or
@@ -627,7 +732,7 @@ impl VkContext {
                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
                 .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
                 .unwrap_or(vk::PipelineCache::null());
-            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy, use_tn16, cache);
+            let pipelines = Pipelines::create(&device, use_push_desc, has_mixed_dot, sg_policy, use_tn16, dn16, dn16_pin, cache);
             if cache != vk::PipelineCache::null() {
                 if let (Ok(data), Some(path)) = (device.get_pipeline_cache_data(cache), cache_path.as_ref()) {
                     if !data.is_empty() && data.len() != initial.len() {
@@ -695,8 +800,9 @@ impl VkContext {
                 staging_size,
                 staging_usage,
                 host_cc | vk::MemoryPropertyFlags::HOST_CACHED,
+                &[],
             )
-            .or_else(|_| alloc_raw_buffer(&device, &mem_props, staging_size, staging_usage, host_cc))?;
+            .or_else(|_| alloc_raw_buffer(&device, &mem_props, staging_size, staging_usage, host_cc, &[]))?;
             let staging_ptr = device.map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())? as *mut u8;
             let iq_data = ocak_gguf::iq_tables::packed_gpu_table();
             let iq_bytes = bytemuck::cast_slice::<u32, u8>(&iq_data);
@@ -706,6 +812,7 @@ impl VkContext {
                 iq_bytes.len() as u64,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &[],
             )?;
             std::ptr::copy_nonoverlapping(iq_bytes.as_ptr(), staging_ptr, iq_bytes.len());
             device.begin_command_buffer(
@@ -725,6 +832,7 @@ impl VkContext {
                 attn_scratch_bytes,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &[],
             )?;
 
             let (q8_scratch, q8_scratch_mem) = alloc_raw_buffer(
@@ -733,6 +841,7 @@ impl VkContext {
                 Q8_SCRATCH_BYTES,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &[],
             )?;
             let ts_period_ns = instance.get_physical_device_properties(phys).limits.timestamp_period as f64;
             let qpool = if gpu_profile() {
@@ -786,6 +895,8 @@ impl VkContext {
                     split_pending: false,
                 }),
                 ts_period_ns,
+                copyq,
+                share_families,
             }))
         }
     }
@@ -800,6 +911,28 @@ impl VkContext {
         self.vram_bytes
     }
 
+    /// PCI vendor id of the device (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel).
+    pub fn vendor_id(&self) -> u32 {
+        unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
+    }
+
+    /// Whether the device is an integrated GPU (its device-local heap is system RAM).
+    pub fn is_integrated(&self) -> bool {
+        unsafe { self.instance.get_physical_device_properties(self._phys).device_type == vk::PhysicalDeviceType::INTEGRATED_GPU }
+    }
+
+    /// Device-local memory still free right now per `VK_EXT_memory_budget` (heap budget minus heap usage of the
+    /// Whether the unabsorbed MLA prefill kernel (`Recorder::mla_mha_prefill`) is available: it needs
+    /// VK_VALVE_shader_mixed_float_dot_product.
+    pub fn has_mla_mha_prefill(&self) -> bool {
+        self.pipelines.mla_mha_prefill.is_some()
+    }
+
+    /// largest device-local heap), when the driver reports it.
+    pub fn vram_free(&self) -> Option<u64> {
+        unsafe { device_local_free(&self.instance, self._phys) }
+    }
+
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
         let size = bytes.max(16);
         let (buf, mem) = unsafe {
@@ -809,6 +942,7 @@ impl VkContext {
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                &self.share_families,
             )?
         };
         Ok(Buffer {
@@ -829,6 +963,7 @@ impl VkContext {
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                &self.share_families,
             )?
         };
         Ok(Buffer {
@@ -856,6 +991,7 @@ impl VkContext {
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                &self.share_families,
             )?;
             // Own the allocation first so a failing map frees it (Buffer's Drop) instead of leaking.
             let buffer = Buffer {
@@ -1152,6 +1288,9 @@ impl VkContext {
             flash_attn: true,
             attn_softcap: 0.0,
             attn_vis_end: 0,
+            attn_sinks: None,
+            sync_wait: 0,
+            sync_signal: 0,
         })
     }
 }
@@ -1183,6 +1322,9 @@ impl Drop for VkContext {
             self.device.destroy_buffer(self.q8_scratch, None);
             self.device.free_memory(self.q8_scratch_mem, None);
             self.pipelines.destroy(&self.device);
+            if let Some(c) = &self.copyq {
+                c.destroy(&self.device);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -1221,6 +1363,7 @@ mod device_select_tests {
                 vendor_id: 0x8086,
                 subgroup_size: 32,
                 vram_bytes: 4 << 30,
+                vram_free: None,
                 discrete: false,
             },
             VkDeviceInfo {
@@ -1229,6 +1372,7 @@ mod device_select_tests {
                 vendor_id: 0x10de,
                 subgroup_size: 32,
                 vram_bytes: 8 << 30,
+                vram_free: None,
                 discrete: true,
             },
             VkDeviceInfo {
@@ -1237,6 +1381,7 @@ mod device_select_tests {
                 vendor_id: 0x1002,
                 subgroup_size: 64,
                 vram_bytes: 16 << 30,
+                vram_free: None,
                 discrete: true,
             },
         ]

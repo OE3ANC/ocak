@@ -13,7 +13,10 @@ fn main() {
         "add",
         "add_scaled",
         "copy",
+        "copy_v4",
         "swiglu",
+        "swiglu_oai",
+        "add_bias_id",
         "geglu",
         "scale",
         "ple_combine",
@@ -46,6 +49,9 @@ fn main() {
         "add_rms_norm_quant",
         "shortconv_step",
         "ssm_conv_silu",
+        "mamba2_conv",
+        "mamba2_scan",
+        "mamba2_scan_tok",
         "deltanet_step",
         "deltanet_step_tok",
         "gdp_step",
@@ -98,6 +104,7 @@ fn main() {
         "rope_yarn_mla",
         "mla_attn",
         "mla_attn_prefill",
+        "mla_unpack_latent",
         "inkling_attn_split",
         "inkling_attn_merge",
         "moe_topk",
@@ -119,6 +126,9 @@ fn main() {
         "inkling_kv_store",
         "inkling_attn_batch",
         "inkling_attn_prefill",
+        "dflash2_conv",
+        "dflash_attn",
+        "dflash_topk16",
     ];
     let has_glslc = Command::new("glslc").arg("--version").output().is_ok();
     let has_usr_glslc = !has_glslc && Command::new("/usr/bin/glslc").arg("--version").output().is_ok();
@@ -141,6 +151,7 @@ fn main() {
         ("attention_wide", "shaders/attention.comp", &["-DNJ=8"]),
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
+        ("attention_bidir_96", "shaders/attention_bidir.comp", &["-DHD=96"]),
         ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),
         // head_dim <= 128: one data word per lane, half the query / accumulator registers (more waves per SIMD).
         (
@@ -162,6 +173,14 @@ fn main() {
             &["-DHDMAX=512", "-DR=32u", "-DBK=8u"],
         ),
         (
+            // Gemma 4 global layers: query rows in registers with 16 lanes per row pair (the per-lane registers of
+            // the 256 build), 64 rows x 4 keys: 79.8 -> 14.4 ms per call at 16k tokens (E4B, RX 6700 XT). R = 32
+            // 23.6 ms, BK 8 / 2 15.0 / 15.7 ms, R = 128 spills; FDOT2 alone on the shared-memory build: -2.4%.
+            "attention_prefill_512q_f2",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DFDOT2", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=4u"],
+        ),
+        (
             "attention_prefill_128_f2",
             "shaders/attention_prefill.comp",
             &["-DHDMAX=128", "-DFDOT2"],
@@ -169,7 +188,9 @@ fn main() {
         (
             "attention_prefill_128q_f2",
             "shaders/attention_prefill.comp",
-            &["-DHDMAX=128", "-DFDOT2", "-DQREG"],
+            // 4 lanes per row pair (the per-lane query / accumulator registers of the 256 build at 8 lanes), 256 rows x
+            // 8 keys: 11.7 -> 9.4 ms per call at 16k tokens (Qwen3-4B). 16 lanes lose (16-18 ms), R = 512 spills.
+            &["-DHDMAX=128", "-DFDOT2", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u"],
         ),
         (
             "attention_prefill_256_f2",
@@ -179,11 +200,19 @@ fn main() {
         (
             "attention_prefill_256q_f2",
             "shaders/attention_prefill.comp",
-            &["-DHDMAX=256", "-DFDOT2", "-DQREG"],
+            // 128 query rows and 4-key tiles: 17.5 -> 11.3 ms per call at 16k tokens (Qwen3.5-4B, RX 6700 XT). R = 256
+            // spills; HD128's QREG build gains nothing from R = 128 (kept at 64 x 16).
+            &["-DHDMAX=256", "-DFDOT2", "-DQREG", "-DR=128u", "-DBK=4u"],
         ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
+        ("mla_mha_prefill", "shaders/mla_mha_prefill.comp", &[]),
+        (
+            "mla_mha_prefill_256",
+            "shaders/mla_mha_prefill.comp",
+            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u"],
+        ),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),
         ("quant_q8_256", "shaders/quant_q8.comp", &["-DGROUP256"]),
         ("idx_score", "shaders/idx_topk.comp", &["-DSCORE"]),
@@ -205,6 +234,10 @@ fn main() {
         ("qmmq256_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M", "-DACT256"]),
         ("qmmq256_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4", "-DACT256"]),
         ("qmmq256_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0", "-DACT256"]),
+        ("qmmq256_q5_0", "shaders/qmm_q8.comp", &["-DQ5_0", "-DACT256"]),
+        ("qmmq256_q4_0", "shaders/qmm_q8.comp", &["-DQ4_0", "-DACT256"]),
+        ("qmmq256_q5_1", "shaders/qmm_q8.comp", &["-DQ5_1", "-DACT256"]),
+        ("qmmq256_mxfp4", "shaders/qmm_q8.comp", &["-DMXFP4", "-DACT256"]),
         ("qmmq256_16_q6_k", "shaders/qmm_q8.comp", &["-DQ6_K", "-DACT256", "-DTN16"]),
         ("qmmq256_16_q8_0", "shaders/qmm_q8.comp", &["-DQ8_0", "-DACT256", "-DTN16"]),
         ("qmmq256_16_q3_k", "shaders/qmm_q8.comp", &["-DQ3_K", "-DACT256", "-DTN16"]),
@@ -219,6 +252,9 @@ fn main() {
         ("qmmq256_16_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M", "-DACT256", "-DTN16"]),
         ("qmmq256_16_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4", "-DACT256", "-DTN16"]),
         ("qmmq256_16_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0", "-DACT256", "-DTN16"]),
+        ("qmmq256_16_q5_0", "shaders/qmm_q8.comp", &["-DQ5_0", "-DACT256", "-DTN16"]),
+        ("qmmq256_16_q4_0", "shaders/qmm_q8.comp", &["-DQ4_0", "-DACT256", "-DTN16"]),
+        ("qmmq256_16_mxfp4", "shaders/qmm_q8.comp", &["-DMXFP4", "-DACT256", "-DTN16"]),
         ("qmmq_q4_k", "shaders/qmm_q8.comp", &["-DQ4_K"]),
         ("qmmq_q5_k", "shaders/qmm_q8.comp", &["-DQ5_K"]),
         ("qmmq_q6_k", "shaders/qmm_q8.comp", &["-DQ6_K"]),
@@ -236,6 +272,10 @@ fn main() {
         ("qmmq_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M"]),
         ("qmmq_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4"]),
         ("qmmq_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0"]),
+        ("qmmq_q5_0", "shaders/qmm_q8.comp", &["-DQ5_0"]),
+        ("qmmq_q4_0", "shaders/qmm_q8.comp", &["-DQ4_0"]),
+        ("qmmq_q5_1", "shaders/qmm_q8.comp", &["-DQ5_1"]),
+        ("qmmq_mxfp4", "shaders/qmm_q8.comp", &["-DMXFP4"]),
         ("qmmq16_q6_k", "shaders/qmm_q8.comp", &["-DQ6_K", "-DTN16"]),
         ("qmmq16_q8_0", "shaders/qmm_q8.comp", &["-DQ8_0", "-DTN16"]),
         ("qmmq16_q3_k", "shaders/qmm_q8.comp", &["-DQ3_K", "-DTN16"]),
@@ -250,6 +290,9 @@ fn main() {
         ("qmmq16_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M", "-DTN16"]),
         ("qmmq16_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4", "-DTN16"]),
         ("qmmq16_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0", "-DTN16"]),
+        ("qmmq16_q5_0", "shaders/qmm_q8.comp", &["-DQ5_0", "-DTN16"]),
+        ("qmmq16_q4_0", "shaders/qmm_q8.comp", &["-DQ4_0", "-DTN16"]),
+        ("qmmq16_mxfp4", "shaders/qmm_q8.comp", &["-DMXFP4", "-DTN16"]),
         ("qmvq_q4_k", "shaders/qmv_q8.comp", &["-DQ4_K"]),
         ("qmvqi_q4_k", "shaders/qmv_q8.comp", &["-DQ4_K", "-DID"]),
         ("qmvqi_q6_k", "shaders/qmv_q8.comp", &["-DQ6_K", "-DID"]),
@@ -257,6 +300,16 @@ fn main() {
         ("qmvqi_iq3_s", "shaders/qmv_q8.comp", &["-DIQ3_S", "-DID"]),
         ("qmvqi_iq3_xxs", "shaders/qmv_q8.comp", &["-DIQ3_XXS", "-DID"]),
         ("qmvqi_iq2_xs", "shaders/qmv_q8.comp", &["-DIQ2_XS", "-DID"]),
+        ("qmvqi_q8_0", "shaders/qmv_q8.comp", &["-DQ8_0", "-DID"]),
+        ("qmvqi_q5_k", "shaders/qmv_q8.comp", &["-DQ5_K", "-DID"]),
+        ("qmvqi_q2_k", "shaders/qmv_q8.comp", &["-DQ2_K", "-DID"]),
+        ("qmvqi_q3_k", "shaders/qmv_q8.comp", &["-DQ3_K", "-DID"]),
+        ("qmvqi_iq2_xxs", "shaders/qmv_q8.comp", &["-DIQ2_XXS", "-DID"]),
+        ("qmvqi_iq2_s", "shaders/qmv_q8.comp", &["-DIQ2_S", "-DID"]),
+        ("qmvqi_iq1_s", "shaders/qmv_q8.comp", &["-DIQ1_S", "-DID"]),
+        ("qmvqi_iq1_m", "shaders/qmv_q8.comp", &["-DIQ1_M", "-DID"]),
+        ("qmvqi_iq4_nl", "shaders/qmv_q8.comp", &["-DIQ4_NL", "-DID"]),
+        ("qmvqi_mxfp4", "shaders/qmv_q8.comp", &["-DMXFP4", "-DID"]),
         ("qmvq_q5_k", "shaders/qmv_q8.comp", &["-DQ5_K"]),
         ("qmvq_q6_k", "shaders/qmv_q8.comp", &["-DQ6_K"]),
         ("qmvq_q8_0", "shaders/qmv_q8.comp", &["-DQ8_0"]),
@@ -275,6 +328,8 @@ fn main() {
         ("qmvq_ptq1_0", "shaders/qmv_q8.comp", &["-DPTQ1_0"]),
         ("qmvq_q5_0", "shaders/qmv_q8.comp", &["-DQ5_0"]),
         ("qmvq_q4_0", "shaders/qmv_q8.comp", &["-DQ4_0"]),
+        ("qmvq_q5_1", "shaders/qmv_q8.comp", &["-DQ5_1"]),
+        ("qmvq_mxfp4", "shaders/qmv_q8.comp", &["-DMXFP4"]),
         ("qmmqg_q4_k", "shaders/qmm_q8.comp", &["-DQ4_K", "-DGROUPED"]),
         ("qmmqg_q5_k", "shaders/qmm_q8.comp", &["-DQ5_K", "-DGROUPED"]),
         ("qmmqg_q6_k", "shaders/qmm_q8.comp", &["-DQ6_K", "-DGROUPED"]),
@@ -292,8 +347,13 @@ fn main() {
         ("qmmqg_iq1_m", "shaders/qmm_q8.comp", &["-DIQ1_M", "-DGROUPED"]),
         ("qmmqg_nvfp4", "shaders/qmm_q8.comp", &["-DNVFP4", "-DGROUPED"]),
         ("qmmqg_ptq1_0", "shaders/qmm_q8.comp", &["-DPTQ1_0", "-DGROUPED"]),
+        ("qmmqg_q5_0", "shaders/qmm_q8.comp", &["-DQ5_0", "-DGROUPED"]),
+        ("qmmqg_q4_0", "shaders/qmm_q8.comp", &["-DQ4_0", "-DGROUPED"]),
+        ("qmmqg_q5_1", "shaders/qmm_q8.comp", &["-DQ5_1", "-DGROUPED"]),
+        ("qmmqg_mxfp4", "shaders/qmm_q8.comp", &["-DMXFP4", "-DGROUPED"]),
         ("deltanet_step_128", "shaders/deltanet_step.comp", &["-DHD128"]),
         ("deltanet_chunk_128", "shaders/deltanet_chunk.comp", &["-DHD128"]),
+        ("deltanet_step_tok16", "shaders/deltanet_step_tok.comp", &["-DCL=16u"]),
         ("ssm_conv_silu_d3", "shaders/ssm_conv_silu.comp", &["-DDCONV3"]),
     ];
     for (name, src, defs) in variants {
@@ -316,6 +376,7 @@ fn main() {
         "attention_prefill_128",
         "attention_prefill_256",
         "attention_prefill_512",
+        "attention_prefill_512q_f2",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",
         "attention_prefill_128q_f2",
@@ -342,8 +403,20 @@ fn main() {
             (format!("{n}_v4"), src.clone(), d)
         })
         .collect();
+    // K4+V2 (OCAK_KV_QUANT=hk4v2): K is 4-bit (5 words), V is 2-bit (3 words) — 2.25x smaller than Q8.
+    let k4v2_twins: Vec<(String, String, Vec<String>)> = jobs
+        .iter()
+        .filter(|(n, _, _)| kv_modules.contains(&n.as_str()))
+        .map(|(n, src, defs)| {
+            let mut d = defs.clone();
+            d.push("-DKV_K4".to_string());
+            d.push("-DKV_V2".to_string());
+            (format!("{n}_k4v2"), src.clone(), d)
+        })
+        .collect();
     jobs.extend(v4_twins);
     jobs.extend(twins);
+    jobs.extend(k4v2_twins);
     // One tiled-prefill matmul source, specialised per weight format.
     let tiled = [
         ("q4_k", "Q4_K"),
@@ -369,6 +442,7 @@ fn main() {
         ("ptq1_0", "PTQ1_0"),
         ("q5_0", "Q5_0"),
         ("q5_1", "Q5_1"),
+        ("mxfp4", "MXFP4"),
     ];
     let src = "shaders/qmm_tiled.comp";
     println!("cargo:rerun-if-changed={src}");

@@ -10,8 +10,41 @@ use ocak_vk::{Buffer, Recorder, VkContext};
 #[cfg(any(feature = "vulkan", feature = "hip"))]
 use std::sync::Arc;
 
-/// Most expert ids one `resolve` call can map (tokens x experts used per token).
+/// Running totals of a model's expert caches since load: lookups that hit, lookups that missed, and the expert bytes
+/// the misses copied in from host memory (over PCIe on a discrete GPU).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheTotals {
+    pub hits: u64,
+    pub misses: u64,
+    pub fill_bytes: u64,
+}
+
+impl CacheTotals {
+    /// Adds one layer's (hits, misses) for experts of `expert_bytes`.
+    pub fn add(&mut self, (hits, misses): (u64, u64), expert_bytes: u64) {
+        self.hits += hits;
+        self.misses += misses;
+        self.fill_bytes += misses * expert_bytes;
+    }
+}
+
+/// Word offset of the (hits, misses) counters in a cache's state buffer (after the id map and the slot lists).
+fn counter_offset(n_expert: usize, slots: u32) -> usize {
+    (1 + n_expert + 2 * slots as usize) * 4
+}
+
+/// (hits, misses) read from a Vulkan cache state buffer.
+#[cfg(feature = "vulkan")]
+pub fn read_counters(ctx: &VkContext, state: &Buffer, n_expert: usize, slots: u32) -> (u64, u64) {
+    let mut c = [0u32; 2];
+    let _ = ctx.download(state, counter_offset(n_expert, slots) as u64, bytemuck::cast_slice_mut(&mut c));
+    (c[0] as u64, c[1] as u64)
+}
+
+/// Most expert ids one `resolve` call can map for the decode-sized paths (tokens x experts used per token).
 pub const MAX_IDS: usize = 32;
+/// Upper bound of one `resolve` call that the resolve shader supports (batched multi-slot decode: up to 16 tokens).
+pub const MAX_IDS_LIMIT: usize = 128;
 
 /// Default cache sizes (experts of 128 per host-resident layer), the best total time for a 2k-token prompt with a
 /// 400-token reply and for an 8k prompt with a 300-token reply in a sweep on a 12 GB RX 6700 XT (see
@@ -95,10 +128,17 @@ impl ExpertCache {
 
     /// Running (hits, misses) of this layer's lookups (diagnostics; reads the GPU state).
     pub fn stats(&self, ctx: &Arc<VkContext>, n_expert: usize) -> (u64, u64) {
-        let mut c = [0u32; 2];
-        let off = ((1 + n_expert + 2 * self.slots as usize) * 4) as u64;
-        let _ = ctx.download(&self.state, off, bytemuck::cast_slice_mut(&mut c));
-        (c[0] as u64, c[1] as u64)
+        read_counters(ctx, &self.state, n_expert, self.slots)
+    }
+
+    /// Bytes of one cached expert (all its tensors).
+    pub fn expert_bytes(&self) -> u64 {
+        self.bufs.iter().map(|b| b.size()).sum::<u64>() / self.slots.max(1) as u64
+    }
+
+    /// Adds this layer's counters to `t`.
+    pub fn add_to(&self, t: &mut CacheTotals, ctx: &Arc<VkContext>, n_expert: usize) {
+        t.add(self.stats(ctx, n_expert), self.expert_bytes());
     }
 
     /// Records the lookup and copies for `count` routed ids (`ids`): afterwards `slot_ids` holds each id's slot and
@@ -153,7 +193,7 @@ impl ExpertCache {
         first: usize,
         mid: impl FnOnce(&mut Recorder<'_>),
     ) {
-        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len() && first <= srcs.len());
+        debug_assert!(count as usize <= MAX_IDS_LIMIT && srcs.len() == self.bufs.len() && first <= srcs.len());
         rec.moe_cache_resolve(ids, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
         mid(rec);
@@ -177,7 +217,7 @@ impl ExpertCache {
         srcs: &[&Buffer],
         slice_bytes: &[u64],
     ) {
-        debug_assert!(count as usize <= MAX_IDS && srcs.len() == self.bufs.len());
+        debug_assert!(count as usize <= MAX_IDS_LIMIT && srcs.len() == self.bufs.len());
         rec.moe_cache_resolve_at(ids, id_off, &self.state, slot_ids, misses, count, n_expert, self.slots);
         rec.barrier();
         self.fill_range(rec, misses, count, srcs, slice_bytes, 0, srcs.len());
@@ -228,6 +268,19 @@ pub struct HipExpertCache {
 
 #[cfg(feature = "hip")]
 impl HipExpertCache {
+    /// Adds this layer's (hits, misses) and fill bytes to `t` (reads the GPU state).
+    pub fn add_to(&self, t: &mut CacheTotals, n_expert: usize) {
+        let mut c = [0u32; 2];
+        if self
+            .state
+            .download_at(counter_offset(n_expert, self.slots), bytemuck::cast_slice_mut(&mut c))
+            .is_ok()
+        {
+            let bytes = self.bufs.iter().map(|b| b.size() as u64).sum::<u64>() / self.slots.max(1) as u64;
+            t.add((c[0] as u64, c[1] as u64), bytes);
+        }
+    }
+
     /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). None when VRAM runs out.
     pub fn new(ctx: &Arc<ocak_hip::HipContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
         if slice_bytes.iter().any(|b| b % 16 != 0) {

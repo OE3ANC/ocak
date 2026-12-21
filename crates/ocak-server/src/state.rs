@@ -60,6 +60,7 @@ pub struct AppState {
     pub(crate) next_bridge_port: AtomicU64,
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
     pub requests_total: AtomicU64,
     /// Memoized `vision_mmproj` results per model id (probing opens GGUFs; cleared by `rescan`).
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
@@ -156,10 +157,10 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
 impl AppState {
     /// The vision projector of a decoder that the native engine serves with image input (`native_vision` on, a
     /// projector of the model's family, see `probe_vision_mmproj`: `qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` /
-    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3; not the ASR model).
+    /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         if !self.cfg.native_vision
-            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "gemma3" | "gemma4")
+            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "gemma3" | "gemma4" | "muse-glimmer")
             || e.is_mmproj
             || e.id.to_lowercase().contains("asr")
         {
@@ -192,6 +193,7 @@ impl AppState {
                     let family = match e.arch.as_str() {
                         "gemma4" => matches!(ty, Some("gemma4v" | "gemma4uv")),
                         "gemma3" => ty == Some("gemma3"),
+                        "muse-glimmer" => matches!(ty, Some("muse-glimmer" | "muse-glimmer-1.5")),
                         _ => ty == Some("qwen3vl_merger"),
                     };
                     family && width.is_none_or(|w| g.get_u64("clip.vision.projection_dim").is_none_or(|d| d == w))
@@ -480,6 +482,7 @@ impl AppState {
             next_bridge_port: AtomicU64::new(39100),
             tokens_generated_total: AtomicU64::new(0),
             kv_radix_hits_total: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
             audio_cache: std::sync::Mutex::new(Default::default()),
@@ -868,10 +871,15 @@ impl AppState {
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         self.cache_engine_status(&entry.id, &eng);
-        *self.native.lock().await = Some(ActiveNative {
-            id: entry.id.clone(),
-            engine: eng,
-        });
+        {
+            let mut native = self.native.lock().await;
+            // A reload of the same model must not inherit the previous engine's idle deadline.
+            self.batcher.cancel_idle_timer();
+            *native = Some(ActiveNative {
+                id: entry.id.clone(),
+                engine: eng,
+            });
+        }
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         self.governor
             .lock()
@@ -996,6 +1004,7 @@ impl AppState {
             hip: self.hip.clone(),
             tokens_generated_total: self.tokens_generated_total.load(Ordering::Relaxed),
             kv_radix_hits_total: self.kv_radix_hits_total.load(Ordering::Relaxed),
+            prompt_tokens_total: self.prompt_tokens_total.load(Ordering::Relaxed),
             requests_total: self.requests_total.load(Ordering::Relaxed),
             sleep_idle_seconds,
             models,
@@ -1033,6 +1042,11 @@ pub(crate) fn engine_status(id: &str, e: &NativeEngine) -> ActiveEngineStatus {
         pager_misses: st.misses,
         pager_evictions: st.evictions,
         pager_allocs: st.allocs,
+        expert_cache: e.expert_cache_totals().map(|t| ExpertCacheStatus {
+            hits: t.hits,
+            misses: t.misses,
+            fill_bytes: t.fill_bytes,
+        }),
         generating: false,
     }
 }
@@ -1129,8 +1143,20 @@ pub struct ActiveEngineStatus {
     pub pager_misses: u64,
     pub pager_evictions: u64,
     pub pager_allocs: u64,
+    /// Routed-expert VRAM caches since load (MoE layers whose experts live in host memory); None without one.
+    pub expert_cache: Option<ExpertCacheStatus>,
     /// The engine was busy generating; the other fields are the last idle snapshot.
     pub generating: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ExpertCacheStatus {
+    /// Expert lookups served from the VRAM cache.
+    pub hits: u64,
+    /// Lookups that copied the expert in from host memory.
+    pub misses: u64,
+    /// Bytes those copies moved (over PCIe on a discrete GPU).
+    pub fill_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1154,6 +1180,7 @@ pub struct StatusSnapshot {
     pub hip: HipProbe,
     pub tokens_generated_total: u64,
     pub kv_radix_hits_total: u64,
+    pub prompt_tokens_total: u64,
     pub requests_total: u64,
     /// Current automatic idle-sleep timeout in seconds (`0` = disabled).
     pub sleep_idle_seconds: u64,

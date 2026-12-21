@@ -505,6 +505,12 @@ pub struct JinjaTemplate {
     /// The template splits message content on `</think>` (DeepSeek-R1 distills): fence each side of
     /// the split separately so the part it keeps (`[-1]`) is still a complete literal span.
     splits_on_think: bool,
+    /// Muse Glimmer: `reasoning_effort` must be one of low / medium / high / xhigh (anything else raises), and the
+    /// reply is a series of addressed messages (`<|start|>assistant to=self|user<|message|>`).
+    muse: bool,
+    /// OpenAI Harmony (gpt-oss): `reasoning_effort` is low / medium / high, and messages use
+    /// `<|start|>assistant<|channel|>analysis|final|commentary<|message|>...<|end|>`.
+    harmony: bool,
     bos: String,
     eos: String,
 }
@@ -618,6 +624,11 @@ impl JinjaTemplate {
         // `| trim` must see through the literal fence around message content (Gemma and others trim it).
         env.add_filter("trim", |v: String| -> String { trim_fenced(&v) });
         env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
+        // Python Jinja: `none is iterable` is false (minijinja iterates none as empty), so a template's
+        // `tools is iterable and tools | length > 0` (Nemotron 3) does not reach `length` on none.
+        env.add_test("iterable", |v: minijinja::Value| {
+            !v.is_none() && !v.is_undefined() && v.try_iter().is_ok()
+        });
         // HF renders templates with `tojson` = `json.dumps(x, ensure_ascii=False, indent=..)`: `", "` / `": "`
         // separators and no HTML escaping. minijinja's own filter escapes `<>&'` and prints compact JSON, so tool
         // definitions reached Qwen4 with every apostrophe as `\u0027`.
@@ -640,6 +651,8 @@ impl JinjaTemplate {
         Ok(Self {
             env,
             splits_on_think: source.contains("split('</think>')") || source.contains("split(\"</think>\")"),
+            muse: source.contains("reasoning_effort_map") && source.contains("<|start|>assistant to="),
+            harmony: source.contains("<|channel|>analysis<|message|>") && source.contains("<|channel|>final<|message|>"),
             bos: bos.to_string(),
             eos: eos.to_string(),
         })
@@ -719,11 +732,29 @@ impl JinjaTemplate {
             eos_token => self.eos.as_str(),
             tools => tools_val,
         };
-        match reasoning_effort {
+        // Muse Glimmer and Harmony (gpt-oss) have no "off": reasoning is a separate message/channel,
+        // skipped by opening the final answer message right away.
+        let (reasoning_effort, open_answer) = match (self.muse, self.harmony, reasoning_effort) {
+            (true, _, Some("off")) => (Some("low"), Some(" to=user<|message|>")),
+            (true, _, None) if !enable_thinking => (Some("low"), Some(" to=user<|message|>")),
+            (true, _, Some(e)) if !matches!(e, "low" | "medium" | "high" | "xhigh") => (None, None),
+            (_, true, Some("off")) => (Some("low"), Some("<|channel|>final<|message|>")),
+            (_, true, None) if !enable_thinking => (Some("low"), Some("<|channel|>final<|message|>")),
+            (_, true, Some("xhigh")) => (Some("high"), None),
+            (_, true, Some(e)) if !matches!(e, "low" | "medium" | "high") => (None, None),
+            (_, _, e) => (e, None),
+        };
+        let mut out = match reasoning_effort {
             Some(effort) => tpl.render(minijinja::context! { reasoning_effort => effort, ..base }),
             None => tpl.render(base),
         }
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+        if let Some(suffix) = open_answer {
+            if add_generation_prompt {
+                out.push_str(suffix);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -871,7 +902,9 @@ pub fn resolve_template(
     // Qwen4's template is ChatML-shaped but not Qwen3's: it always opens with a `Reasoning effort is set to ...` system
     // turn, generates after a bare `<think>`, and renders tools and tool turns itself, so only the model's own
     // template reproduces its prompts.
-    let own_template = chat_template.is_some_and(|t| t.contains("Reasoning effort is set to"));
+    // Nemotron 3 (`truncate_history_thinking`): ChatML-shaped too, but its generation prompt opens `<think>\n` (or an
+    // empty `<think></think>` without thinking), it always renders a system turn, and tools use its own XML layout.
+    let own_template = chat_template.is_some_and(|t| t.contains("Reasoning effort is set to") || t.contains("truncate_history_thinking"));
     if !own_template && !matches!(fam, TemplateFamily::Zephyr | TemplateFamily::Llama2 | TemplateFamily::Raw) {
         return (fam, None);
     }
@@ -1060,6 +1093,18 @@ mod jinja_tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn none_is_not_iterable() {
+        // Nemotron 3: `tools is iterable and tools | length > 0` must not reach `length` when no tools are given.
+        let t = JinjaTemplate::new(
+            "{%- if tools is iterable and tools | length > 0 %}T{% endif %}{{ 'x' is iterable }}{{ [] is iterable }}",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(t.render(&[], false, false).unwrap(), "TrueTrue");
     }
 
     #[test]

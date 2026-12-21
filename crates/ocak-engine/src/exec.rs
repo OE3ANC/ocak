@@ -72,6 +72,10 @@ pub struct HipMtpShared {
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
     fn name(&self) -> String;
+    /// Running totals of the routed-expert VRAM caches (None without one); reads a few words of GPU state per layer.
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        None
+    }
     /// Tokens the executor's KV caches are allocated for right now, when that is less than the context limit (they grow on demand).
     fn kv_capacity(&self) -> Option<usize> {
         None
@@ -80,6 +84,12 @@ pub trait Executor: Send {
     /// when `fresh` (nothing cached is reused) shrink them back if they are larger than that needs. Default: no-op.
     fn reserve_context(&mut self, _tokens: usize, _fresh: bool) -> Result<(), EngineError> {
         Ok(())
+    }
+    /// When no request or slot is active, the capacity to return to and how long to keep the reusable
+    /// prefix state warm first (ms). The engine drops every reusable KV pointer and slot state before
+    /// calling `reserve_context` to shrink. `None` (default) leaves the grown tier alone.
+    fn idle_shrink_target(&self) -> Option<(usize, u64)> {
+        None
     }
     /// The hidden state the MTP drafter conditions on, from the last forward with `Out::hidden` (default: `hidden()`).
     fn mtp_hidden(&self) -> &[f32] {
@@ -230,6 +240,20 @@ pub trait Executor: Send {
     }
     /// Releases slot `id`'s recurrent state.
     fn slot_state_free(&mut self, _id: usize) {}
+    /// Copies the working sequence's first `len` positions (caches and recurrent state) into host memory under `id`, so
+    /// another request can use the working state and this one resume later; false when unsupported or out of memory.
+    fn park_sequence(&mut self, _id: usize, _len: usize) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// Copies parked sequence `id` back into the working state and frees it; false when there is none.
+    fn unpark_sequence(&mut self, _id: usize) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    fn drop_parked(&mut self, _id: usize) {}
+    /// Host memory the parked sequences take.
+    fn parked_bytes(&self) -> u64 {
+        0
+    }
     /// Whether `forward_multi_slot` can decode hybrid models (needs `slot_state_*`).
     fn supports_hybrid_slots(&self) -> bool {
         false
@@ -320,6 +344,30 @@ pub trait Executor: Send {
         u32,
     )> {
         None
+    }
+    /// Optional shared Vulkan context + token_embd + lm_head weights for DFlash speculative drafting.
+    #[cfg(feature = "vulkan")]
+    fn dflash_gpu_shared(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<ocak_vk::VkContext>,
+        std::sync::Arc<ocak_vk::Buffer>,
+        ocak_vk::WType,
+        u32,
+        u32,
+        std::sync::Arc<ocak_vk::Buffer>,
+        ocak_vk::WType,
+        u32,
+        u32,
+    )> {
+        None
+    }
+    /// Configure target layer indices whose residual-stream inputs (`inpL`) are captured during forward passes
+    /// (for DFlash feature fusion). Pass an empty slice to disable.
+    fn set_layer_taps(&mut self, _layers: &[usize], _max_rows: usize) {}
+    /// Drain the captured layer-input features since the last call, laid out as `[n_tokens, n_taps, n_embd]`.
+    fn take_layer_taps(&mut self) -> Vec<f32> {
+        Vec::new()
     }
     /// Optional shared HIP context, compiled kernels, and lm_head weight for HIP-accelerated MTP drafting.
     #[cfg(feature = "hip")]

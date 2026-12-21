@@ -78,8 +78,14 @@ prefills the rest. Unused pages are evicted least-recently-used. Models with rec
 (DeltaNet, short convolutions) also need the recurrent state at the resume point: during prefill the
 engine snapshots it (host memory, LRU, `OCAK_REC_SNAP_MB` budget) at page-aligned positions, every
 `OCAK_REC_SNAP_EVERY` tokens plus one just before the end of the prompt, and a later prompt resumes
-from the longest snapshot still covered by KV pages. A resumed run finishes the prompt in a smaller batch than a full prefill would, so floating-point rounding can differ slightly and a near-tie greedy token may differ between the two. Xing and Inkling do not export their state yet
-and still prefill fully.
+from the longest snapshot still covered by KV pages. A resumed run finishes the prompt in a smaller batch than a full prefill would, so floating-point rounding can differ slightly and a near-tie greedy token may differ between the two. Executors with their own position-indexed KV keep
+one state per request instead, for the next chat turn to resume from: Qwen4 and Nemotron-H take it at the start of the
+prompt's final `<|im_start|>` turn (the next turn re-renders the generation header) once the text before it reaches
+`OCAK_LINEAR_SNAP_MIN` tokens, Inkling and NemoChonk at the end of
+the prompt (`[/INST]` prompts are a prefix of the next turn's). Xing's per-position KV resumes any common prefix of the
+previous sequence. Qwen4 also parks up to `OCAK_PARK_SEQS` earlier sequences in host memory (their whole caches and
+state, with their resume points): a request that cannot continue the live sequence parks it first, and one that extends
+a parked sequence copies it back, so an agent's side requests or a switch between chats do not cost a full prefill.
 
 With `OCAK_KV_CACHE_FILE`, cached prefixes are written to disk when the model is unloaded
 (8-bit compressed, tagged with the model file and KV layout) and restored on the next matching
@@ -109,7 +115,10 @@ step itself (conv + DeltaNet / ShortConv, which are inherently per sequence) run
 that slot's state. A lone request still takes the single-request path (MTP, prompt lookup, prefix
 snapshots); slots are used when another request for the model is already waiting, so a request
 that arrives mid-generation waits for that generation to finish. If the GPU has no memory for
-another sequence state, the request waits for a running one to finish. Xing and Inkling (MoE) still
+another sequence state, the request waits for a running one to finish. Qwen4 (`qwen4exp`, Vulkan) batches the
+same way, but its KV and sparse-indexer caches are per-layer contiguous buffers rather than engine pages, so each
+sequence owns a whole cache set (KV, indexer keys, DeltaNet states, PLE history, token history) that grows on its own
+from 2k tokens; loading and saving a slot swaps buffer handles instead of copying. Xing and Inkling (MoE) still
 process one request at a time.
 
 ## Memory planning for large models

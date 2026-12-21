@@ -103,6 +103,20 @@ pub struct ArchSpec {
     pub moe_vram_reserve_mb: u64,
     /// Allow non-1.0 `rope.scaling.factor` without linear RoPE scaling (handled by custom executor).
     pub allows_custom_rope_scaling: bool,
+    /// Global (non-sliding) attention layers use no positional encoding (NoPE): `bienenelfe1`.
+    pub nope_global: bool,
+    /// The sigmoid router adds `exp_probs_b` to the raw logit for the selection (`bienenelfe1`) instead of to the
+    /// sigmoid probability (MiniCPM5 / GLM-4 MoE).
+    pub router_bias_on_logit: bool,
+    /// Unweighted RMS norm on the input embeddings (`muse-glimmer`).
+    pub embd_rms_norm: bool,
+    /// Epsilon of the post-attention / post-FFN norms when it differs from the pre-norms' (`muse-glimmer`: 1e-8);
+    /// 0 = the model's `layer_norm_rms_epsilon`.
+    pub post_norm_eps: f32,
+    /// Logits are multiplied by `{arch}.logit_scale` before the soft-cap (`muse-glimmer`; folded into the final norm).
+    pub logit_scale: bool,
+    /// Clamped SwiGLU MoE activation (`gpt-oss`: `alpha = 1.702`, `limit = 7.0`).
+    pub swiglu_oai: bool,
 }
 
 impl ArchSpec {
@@ -137,6 +151,12 @@ impl ArchSpec {
             default_cpu_moe: 0,
             moe_vram_reserve_mb: 0,
             allows_custom_rope_scaling: false,
+            nope_global: false,
+            router_bias_on_logit: false,
+            embd_rms_norm: false,
+            post_norm_eps: 0.0,
+            logit_scale: false,
+            swiglu_oai: false,
         }
     }
 }
@@ -251,6 +271,16 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("xing4_0")
     },
     ArchSpec {
+        // DeepSeek-V2 / V2-Lite / V3 / GLM-4.7-Flash / Kimi-K2: MLA attention + leading dense + MoE + shared expert.
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        default_cpu_moe: 12,
+        moe_vram_reserve_mb: 1536,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("deepseek2")
+    },
+    ArchSpec {
         moe: MoeStyle::Custom,
         custom_exec: true,
         hip_spills_experts: true,
@@ -300,6 +330,62 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         hip_supported: false,
         allows_custom_rope_scaling: true,
         ..ArchSpec::base("nemochonk")
+    },
+    ArchSpec {
+        // Aleph Alpha Bienenelfe (Mini / 1.1): sliding-window layers with RoPE, NoPE global layers, sandwich norms,
+        // QK-norm, 384 sigmoid-routed experts (logit bias for the selection) plus one shared expert.
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::SigmoidShared,
+        may_have_post_norms: true,
+        nope_global: true,
+        router_bias_on_logit: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("bienenelfe1")
+    },
+    ArchSpec {
+        // Meta Muse Glimmer (30B, 1.5): dense; 3 sliding-window layers with interleaved RoPE per NoPE global layer,
+        // sandwich norms (post-norm eps 1e-8), QK-norm (query norm carries `qk_scale_factor`), elementwise sigmoid
+        // output gate, RMS-normed input embeddings, logit multiplier then soft-cap.
+        layout: LayerLayout::PeriodicSwa,
+        attn_gate: AttnGateStyle::ElemProj,
+        rope_mode: 0,
+        may_have_post_norms: true,
+        nope_global: true,
+        embd_rms_norm: true,
+        post_norm_eps: 1e-8,
+        logit_scale: true,
+        hip_supported: false,
+        // Images (`vision_muse.rs`): causal, plain sequential positions, between `<|image_start|>` and `<|image_end|>`.
+        image_linear_positions: true,
+        image_pad_token: "<|patch|>",
+        ..ArchSpec::base("muse-glimmer")
+    },
+    ArchSpec {
+        // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN
+        // or routed experts, one op per block (`nemotron_h_exec.rs`).
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("nemotron_h")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("nemotron_h_moe")
+    },
+    ArchSpec {
+        // OpenAI gpt-oss (20B / 120B): alternating SWA(128) + full attention with per-head attention sinks,
+        // YaRN RoPE, Q/K/V/O/router/expert biases, and MXFP4 MoE with clamped SwiGLU (alpha=1.702, limit=7.0).
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::Softmax,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        swiglu_oai: true,
+        hip_supported: true,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 1536,
+        ..ArchSpec::base("gpt-oss")
     },
 ];
 

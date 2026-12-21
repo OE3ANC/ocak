@@ -25,6 +25,39 @@ impl Loader {
         Ok(Some(Self(pool)))
     }
 
+    // Keep predictor bookkeeping and the optional packed-weight source out of the Vulkan recorder.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_routed(
+        &self,
+        ctx: &VkContext,
+        g: &GgufFile,
+        exp: &mut GExp,
+        weights: &[Layer],
+        il: usize,
+        ids: &[u32],
+        #[cfg(unix)] predictor: &mut Option<super::project::predict::Predictor>,
+    ) -> Result<u64, EngineError> {
+        let f = &weights[il].ffn;
+        #[cfg(unix)]
+        if let Some(pred) = predictor {
+            pred.record(il, ids);
+        }
+
+        self.fill(
+            ctx,
+            g,
+            exp,
+            [&f.gate_exps, &f.up_exps, &f.down_exps],
+            #[cfg(unix)]
+            match predictor.as_ref().and_then(|p| p.hot.as_ref()) {
+                Some(h) => Source::Hot(ids, il, h),
+                None => Source::Demand(ids),
+            },
+            #[cfg(not(unix))]
+            Source::Demand(ids),
+        )
+    }
+
     pub(super) fn fill(&self, ctx: &VkContext, g: &GgufFile, e: &mut GExp, w: [&Mat; 3], source: Source<'_>) -> Result<u64, EngineError> {
         let ids = source.ids();
         let missing = e.missing.as_mut().unwrap();

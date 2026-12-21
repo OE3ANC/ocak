@@ -141,7 +141,7 @@ struct PleHash {
     vocab: Vec<u64>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct State {
     pub(crate) conv: Vec<Vec<f32>>,
     pub(crate) ssm: Vec<Vec<f32>>,
@@ -1280,6 +1280,14 @@ pub(crate) fn qwen4_raw_in_gtt() -> bool {
     !std::env::var("OCAK_QWEN4_RAW_GTT").is_ok_and(|v| v == "0")
 }
 
+/// True when prefill overlaps the staging copy of the next host-resident layer's experts with the current layer's
+/// compute on the copy queue (a second VRAM staging set, one more layer of experts, taken from the expert budget only
+/// while some experts live in host memory). `OCAK_QWEN4_STAGE_OVERLAP=0` turns it off.
+pub(crate) fn qwen4_stage_overlap() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_STAGE_OVERLAP").is_ok_and(|v| v == "0"))
+}
+
 /// True when the file carries its own MTP block after the main layers (the layout llama.cpp converters write:
 /// `block_count` counts it and `nextn_predict_layers` is 1), not in a separate `mtp-*.gguf`.
 pub(crate) fn has_embedded_mtp(g: &GgufFile) -> bool {
@@ -1493,6 +1501,15 @@ impl Qwen4Exec {
         let keep = self.st.toks.len().saturating_sub(n);
         self.st.toks.truncate(keep);
         self.st.rope_pos.truncate(keep);
+    }
+
+    /// Exchanges the CPU-side sequence state with `other` (multi-slot decode keeps one per sequence).
+    pub(crate) fn state_clone(&self) -> State {
+        self.st.clone()
+    }
+
+    pub(crate) fn swap_state(&mut self, other: &mut State) {
+        std::mem::swap(&mut self.st, other);
     }
 
     pub(crate) fn cpu_restore(&mut self, toks: Vec<u32>, hist: &[f32]) {

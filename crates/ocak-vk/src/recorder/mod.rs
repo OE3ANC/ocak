@@ -25,6 +25,11 @@ pub struct Recorder<'a> {
     pub(crate) attn_softcap: f32,
     /// See `set_attn_vis_end` (0 = causal).
     pub(crate) attn_vis_end: u32,
+    /// Optional per-query-head attention sink logits `[n_heads]` (`gpt-oss`).
+    pub(crate) attn_sinks: Option<vk::Buffer>,
+    /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
+    pub(crate) sync_wait: u64,
+    pub(crate) sync_signal: u64,
 }
 
 #[inline]
@@ -191,18 +196,26 @@ impl<'a> Recorder<'a> {
     /// Submits what has been recorded so far without waiting and keeps recording into a second command buffer, so the GPU
     /// starts on the first part while the CPU records the rest. The new part begins with a full barrier on everything
     /// submitted before. A no-op when profiling or without push descriptors (the descriptor pool is per command buffer).
+    /// Can be called again: the part submitted by the previous split is waited for first (its command buffer is reused),
+    /// so a long recording can be cut into several submissions (each one is a separate GPU job for the kernel's hang
+    /// timeout, 2 s by default on recent amdgpu).
     /// Every buffer the recording uses must outlive the whole recording (until `finish*` or the recorder's drop): the
     /// first part is already running, and `Buffer::drop` only waits for async uploads, not for a split recording.
     pub fn split(&mut self) -> Result<(), VkError> {
-        if self.exec.qpool != vk::QueryPool::null() || self.ctx.push_desc.is_none() || self.exec.split_pending {
+        if !self.can_split() {
             return Ok(());
         }
         unsafe {
             let dev = &self.ctx.device;
+            if self.exec.split_pending {
+                dev.wait_for_fences(&[self.exec.alt_fence], true, u64::MAX)?;
+                dev.reset_fences(&[self.exec.alt_fence])?;
+                self.exec.split_pending = false;
+            }
             dev.end_command_buffer(self.exec.cmd_buf)?;
             dev.reset_fences(&[self.exec.fence])?;
             let bufs = [self.exec.cmd_buf];
-            dev.queue_submit(self.ctx.queue, &[vk::SubmitInfo::default().command_buffers(&bufs)], self.exec.fence)?;
+            self.submit_synced(&bufs, self.exec.fence)?;
             let exec = &mut *self.exec;
             std::mem::swap(&mut exec.cmd_buf, &mut exec.alt_cmd);
             std::mem::swap(&mut exec.fence, &mut exec.alt_fence);
@@ -226,6 +239,51 @@ impl<'a> Recorder<'a> {
             );
         }
         self.q8_cache.clear();
+        Ok(())
+    }
+
+    /// Whether `split` really submits (not while profiling, nor without push descriptors).
+    pub fn can_split(&self) -> bool {
+        self.exec.qpool == vk::QueryPool::null() && self.ctx.push_desc.is_some()
+    }
+
+    /// The next submission of this recording (`split` or the final one) waits for copy-queue point `wait_copy` (see
+    /// `VkContext::copy_async`) before it starts and signals main point `signal_main` when it is done (0: none).
+    pub fn set_submit_sync(&mut self, wait_copy: u64, signal_main: u64) {
+        self.sync_wait = wait_copy;
+        self.sync_signal = signal_main;
+    }
+
+    /// Submits `bufs` on the main queue with the pending `set_submit_sync` waits / signals.
+    unsafe fn submit_synced(&mut self, bufs: &[vk::CommandBuffer], fence: vk::Fence) -> Result<(), VkError> {
+        let (w, sg) = (std::mem::take(&mut self.sync_wait), std::mem::take(&mut self.sync_signal));
+        match (&self.ctx.copyq, w > 0 || sg > 0) {
+            (Some(q), true) => {
+                let waits = [q.copy_sem];
+                let wait_vals = [w];
+                let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+                let sigs = [q.main_sem];
+                let sig_vals = [sg];
+                let (nw, ns) = (usize::from(w > 0), usize::from(sg > 0));
+                let mut ts = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(&wait_vals[..nw])
+                    .signal_semaphore_values(&sig_vals[..ns]);
+                let si = vk::SubmitInfo::default()
+                    .wait_semaphores(&waits[..nw])
+                    .wait_dst_stage_mask(&wait_stages[..nw])
+                    .command_buffers(bufs)
+                    .signal_semaphores(&sigs[..ns])
+                    .push_next(&mut ts);
+                self.ctx.device.queue_submit(self.ctx.queue, &[si], fence)?;
+                if sg > 0 {
+                    q.main_submitted.fetch_max(sg, std::sync::atomic::Ordering::Release);
+                }
+            }
+            _ => self
+                .ctx
+                .device
+                .queue_submit(self.ctx.queue, &[vk::SubmitInfo::default().command_buffers(bufs)], fence)?,
+        }
         Ok(())
     }
 
@@ -337,7 +395,14 @@ impl<'a> Recorder<'a> {
     pub(crate) fn end_submit(&mut self) -> Result<(), VkError> {
         unsafe {
             self.ctx.device.end_command_buffer(self.exec.cmd_buf)?;
-            self.ctx.submit_wait(&self.exec)?;
+            if self.sync_wait > 0 || self.sync_signal > 0 {
+                self.ctx.device.reset_fences(&[self.exec.fence])?;
+                let bufs = [self.exec.cmd_buf];
+                self.submit_synced(&bufs, self.exec.fence)?;
+                self.ctx.device.wait_for_fences(&[self.exec.fence], true, u64::MAX)?;
+            } else {
+                self.ctx.submit_wait(&self.exec)?;
+            }
             self.ctx.drain_async(&mut self.exec);
             let n = self.exec.q_names.len();
             if n > 0 {

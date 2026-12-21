@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "ocak", about = "Ocak ground-up LLM CLI & TUI")]
+#[command(name = "ocak", version, about = "Ocak ground-up LLM CLI & TUI")]
 struct Cli {
     /// Select GPU by 0-based index (from `ocak hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, global = true, env = "OCAK_GPU")]
@@ -34,11 +34,17 @@ fn default_models_dir() -> PathBuf {
 mod chat;
 #[path = "../hf.rs"]
 mod hf;
+#[path = "../top.rs"]
+mod top;
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Print live GPU/CPU/Vulkan/HIP hardware telemetry
-    Hw,
+    Hw {
+        /// Also time host<->GPU and on-GPU copies on the selected Vulkan device (about 2 s, 768 MiB of memory)
+        #[arg(long)]
+        measure: bool,
+    },
     /// Inspect local GGUF models, .digest SHA-256 cache, and models-preset.ini
     Inspect {
         #[arg(long, env = "OCAK_MODELS_DIR")]
@@ -187,7 +193,7 @@ enum Cmd {
         #[arg(long)]
         temp: Option<f32>,
     },
-    /// Zero-dependency ANSI live dashboard polling ocakd
+    /// Live dashboard of a running ocakd (GPU, memory, throughput, loaded model, models)
     Top {
         #[arg(long, default_value = "127.0.0.1:8090")]
         addr: String,
@@ -226,9 +232,58 @@ fn main() -> Result<()> {
         .block_on(async_main(cli))
 }
 
+/// `ocak hw --measure`: copy rates on the selected Vulkan device. Host-memory reads bound every model whose weights
+/// do not fit in VRAM (spilled layers, the expert cache's fills, GTT-resident experts), so a slow figure here
+/// (PCIe link trained below its width or generation, a card in a chipset slot) explains slow offloaded decode.
+fn measure_bandwidth() -> Result<()> {
+    use ocak_vk::{Buffer, VkContext, VkError};
+    const MIB: u64 = 1 << 20;
+    let bytes = 256 * MIB;
+    let ctx = VkContext::new_light()?;
+    let host = ctx.create_gtt_buffer(bytes)?;
+    let a = ctx.create_device_buffer(bytes)?;
+    let b = ctx.create_device_buffer(bytes)?;
+    // Best of five after a warm-up run: the figure is the link's rate, not the scheduler's noise.
+    let best = |f: &dyn Fn() -> Result<(), VkError>| -> Result<f64> {
+        f()?;
+        let mut t_best = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            f()?;
+            t_best = t_best.min(t.elapsed().as_secs_f64());
+        }
+        Ok(bytes as f64 / t_best / 1e9)
+    };
+    let copy = |src: &Buffer, dst: &Buffer| -> Result<(), VkError> {
+        let mut r = ctx.begin();
+        r.copy_buf_region(src, 0, dst, 0, bytes);
+        r.finish_and_wait()
+    };
+    println!("Bandwidth on {} (256 MiB copies, best of 5):", ctx.device_name());
+    println!("  host -> VRAM, main queue      : {:6.1} GB/s", best(&|| copy(&host, &a))?);
+    println!("  VRAM -> host, main queue      : {:6.1} GB/s", best(&|| copy(&a, &host))?);
+    println!("  VRAM -> VRAM                  : {:6.1} GB/s", best(&|| copy(&a, &b))?);
+    if ctx.has_copy_queue() {
+        let on_copyq = |groups: Option<u32>| -> Result<(), VkError> {
+            let c = [(&host, &a, bytes)];
+            let v = match groups {
+                Some(g) => ctx.copy_async_groups(&c, 0, g)?,
+                None => ctx.copy_async(&c, 0)?,
+            };
+            ctx.wait_copy(v)
+        };
+        println!("  host -> VRAM, copy queue      : {:6.1} GB/s", best(&|| on_copyq(Some(0)))?);
+        println!("  host reads by a shader (wide) : {:6.1} GB/s", best(&|| on_copyq(Some(64)))?);
+        println!("  prefill-overlap copy (narrow) : {:6.1} GB/s", best(&|| on_copyq(None))?);
+    } else {
+        println!("  (no separate copy queue: prefill copies do not overlap compute on this device)");
+    }
+    Ok(())
+}
+
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.cmd {
-        Cmd::Hw => {
+        Cmd::Hw { measure } => {
             let cpu = cpu_info();
             let mem = host_memory();
             println!(
@@ -273,8 +328,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                     for d in &devs {
                         let kind = if d.discrete { "discrete" } else { "integrated" };
                         let mark = if sel.as_ref().ok() == Some(&d.index) { " *" } else { "" };
+                        let free = d
+                            .vram_free
+                            .map(|f| format!(", {:.2} GiB free", f as f64 / (1u64 << 30) as f64))
+                            .unwrap_or_default();
                         println!(
-                            "  [{}] {} ({kind}, subgroup={}, vram={:.2} GiB){mark}",
+                            "  [{}] {} ({kind}, subgroup={}, vram={:.2} GiB{free}){mark}",
                             d.index,
                             d.name,
                             d.subgroup_size,
@@ -292,6 +351,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             println!("HIP runtime: available={} ({})", hip.available, hip.detail);
             let strata = StrataBridge::probe();
             println!("Strata: binary_present={} ({})", strata.binary_present, strata.root.display());
+            if measure {
+                if let Err(e) = measure_bandwidth() {
+                    println!("Bandwidth: could not measure ({e})");
+                }
+            }
         }
         Cmd::Inspect { models_dir, extra_dir } => {
             let models_dir = models_dir.unwrap_or_else(default_models_dir);
@@ -863,60 +927,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             })?;
         }
         Cmd::Top { addr, api_key } => {
-            let clean = addr.trim_start_matches("http://").to_string();
-            let auth = api_key.filter(|k| !k.is_empty()).map(|k| format!("Bearer {k}"));
-            let headers: Vec<(&str, &str)> = auth.as_deref().map(|a| vec![("Authorization", a)]).unwrap_or_default();
-            loop {
-                print!("\x1b[2J\x1b[H");
-                match ocak_federation::bridges::http_request_with_headers(
-                    &clean,
-                    "GET",
-                    "/v1/ocak/status",
-                    "application/json",
-                    &[],
-                    &headers,
-                )
-                .await
-                {
-                    Ok((200, body)) => {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
-                            println!("=== OCAK TOP ({clean}) ===  [Ctrl+C to exit]");
-                            if let Some(g) = v.get("gpu").and_then(|x| x.as_object()) {
-                                let vu = g.get("vram_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let vt = g.get("vram_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
-                                let gu = g.get("gtt_used_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) / (1u64 << 30) as f64;
-                                let gt = g.get("gtt_total_bytes").and_then(|x| x.as_f64()).unwrap_or(1.0) / (1u64 << 30) as f64;
-                                println!(
-                                    "VRAM: {vu:.2}/{vt:.2} GiB | GTT: {gu:.2}/{gt:.2} GiB | Power: {:.1}W | Temp: {:.0}C | Busy: {}%",
-                                    g.get("power_watts").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                                    g.get("temp_celsius").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                                    g.get("gpu_busy_percent").and_then(|x| x.as_u64()).unwrap_or(0)
-                                );
-                            }
-                            println!(
-                                "Tokens: {} | Requests: {} | Radix KV hits: {}",
-                                v["tokens_generated_total"], v["requests_total"], v["kv_radix_hits_total"]
-                            );
-                            println!("\n{:<34} {:<10} {:<14} STATE", "MODEL", "ARCH", "ENGINE");
-                            if let Some(ms) = v.get("models").and_then(|x| x.as_array()) {
-                                for m in ms {
-                                    println!(
-                                        "{:<34} {:<10} {:<14} {}",
-                                        m["id"].as_str().unwrap_or(""),
-                                        m["arch"].as_str().unwrap_or(""),
-                                        m["engine"].as_str().unwrap_or(""),
-                                        m["residency"].as_str().unwrap_or("")
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => println!("Waiting for ocakd at {clean}: {e}"),
-                    Ok((c, _)) => println!("HTTP {c} from {clean}"),
-                }
-                let _ = std::io::stdout().flush();
-                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-            }
+            top::run(top::TopOpts { addr, api_key }).await?;
         }
     }
     Ok(())

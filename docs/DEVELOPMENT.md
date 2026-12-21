@@ -192,6 +192,27 @@ Decided against, or not possible here, with the reason:
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
+- **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
+  (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
+  the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the
+  paged KV kernels, `ReLU²` experts placed VRAM -> GTT -> CPU like NemoChonk. Nemotron 3 Nano 30B-A3B Q4_K_M against
+  llama.cpp (oracle `parity-test`): logit cosine 0.997-0.9999 on four prompts for Vulkan and for the CPU (Vulkan vs CPU
+  0.9988-0.9997; the three disagree by about the same amount, also with `OCAK_QMV_INT8=0 OCAK_MMQ=0`), same top-1
+  except one near-tie on the CPU (0.1 logit gap; Vulkan and llama.cpp agree there); count-test, counting to 1500
+  (7.9k tokens) and a 5.4k-token needle pass; greedy text is identical with every expert placement (LRU slots on
+  and off, 7 layers on the CPU) and across server requests (the recurrent state is reset per request). Chat renders the model's own
+  template (`<think>\n` opened by the prompt, the system turn always present, tools declared in its XML layout) and
+  tool calls use the Qwen4 dialect; that template needed `none is iterable` to be false, as in Python Jinja. No HIP
+  path (`--backend hip` loads Vulkan), no slots or MTP; prefill submissions split every 8 layers
+  (`OCAK_NEMOTRON_PREFILL_SPLIT`), chunk `OCAK_NEMOTRON_PB` (512). Decode is bound by expert reads over PCIe, so VRAM
+  layers are demoted to GTT until each GTT layer has `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots: 7 VRAM + 16 GTT with
+  30 slots decodes 51 tok/s on generated text against 42 with 10 + 13 and 7 slots, for ~10% of prefill. Dense
+  `nemotron_h` is untested (no model here); Mamba2 shapes beyond the kernels (head_dim > 64 or d_state > 128)
+  fall back to the CPU executor. Nemotron 3.5 Bolt 74B-A9B (NVIDIA's 24GB GGUF: NVFP4 `ssm_in` / `ssm_out` with
+  scalar `.scale` tensors, IQ2_XXS latent experts, 240-496 experts and 1536-2560 FFN widths per layer, 9 used per
+  layer given as an array) runs on the same executors: logit cosine 0.999998-0.999999 against llama.cpp on three
+  prompts for Vulkan and the CPU, same top-3; count-test, counting to 1500 and the 5.4k needle pass; chat (391) and the
+  full tool cycle work. Per-expert `.scale` tensors and differing per-layer `expert_used_count` are rejected at load.
 - **Gemma 4 (`gemma4`)**: E2B, E4B, 12B, 26B-A4B (MoE), and 31B run on Vulkan, on the HIP executor (26B-A4B spills routed experts with the VRAM expert cache when needed; 31B dense falls back to Vulkan when it exceeds free VRAM) and on
   the CPU (HIP: wide-head kernels in a second `HipDenseOps` module compiled with `-DHD_WIDE`, 32-way split-K for the
   512-wide layers; E4B ~57 tok/s short / 44 tok/s at 8k tokens vs 78 / 71 on Vulkan, same text as llama.cpp).
@@ -207,6 +228,17 @@ Decided against, or not possible here, with the reason:
   CPU and Vulkan kernels) and runs on the CPU reference executor as well. 31B (18 GB dense) runs with the layers that do
   not fit in free VRAM kept in host-visible memory (`ocak: weights exceed free VRAM`, generic for every dense
   model): ~2.6 tok/s here, output identical to llama.cpp.
+- **Bienenelfe (`bienenelfe1`, added 2026-12-19)**: Aleph Alpha's Bienenelfe-Mini (12B, 384 experts of width 192,
+  6 routed + 1 shared) runs on Vulkan and the CPU executor (HIP falls back to Vulkan: its router kernel stops at 256
+  experts). It reuses the `PeriodicSwa` layout with the per-layer `sliding_window_pattern` array: 513-token
+  sliding-window layers with RoPE, global layers without positional encoding (`nope_global`: `n_rot = 0`, the rope
+  dispatch is skipped), Gemma-style sandwich norms, QK-norm, and a sigmoid router whose selection bias is added to the
+  raw logit (`router_bias_on_logit`, `moe_topk` mode 2) with unnormalized sigmoid weights. Verified against llama.cpp
+  (logit cosine 0.9994-0.99995 Vulkan, 0.9996-0.9999 CPU over six prompts, one prompt at 0.998 Vulkan; CPU greedy text identical to
+  llama.cpp's CPU run, greedy text unchanged with 20 layers' experts in host memory (expert cache on and off), needle 3.5k tokens back and counting to 1500 correct on
+  both backends, chat template with reasoning and tool calls). Q4_K_M on the 12 GB card: 4.6k tok/s prefill at 512
+  tokens, 4.1k at 4096 (llama.cpp 4.9k / 4.0k), ~198 tok/s decode (llama.cpp 263: the gap is launch-bound small
+  matvecs, about 40 dispatches per layer). Bienenelfe-1.1 has the same architecture but was not run here.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
   tokenizer, chat template). 27B is supported too (its query scale `1/sqrt(n_embd/n_head)` is folded into the
   query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see below). On HIP prompt-lookup drafts are off for

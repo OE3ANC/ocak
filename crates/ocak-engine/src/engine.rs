@@ -1,3 +1,4 @@
+mod project_resume;
 use crate::config::ModelConfig;
 use crate::cpu_exec::CpuExec;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
@@ -87,6 +88,10 @@ impl NativeEngine {
             "<|message_user|>",
             "<_user>",
             "<|user|>",
+            "<|start|>",
+            "<|turn>",
+            "<start_of_turn>",
+            "<|system|>",
             "[INST]",
         ];
         // Prompts that fit are left alone; once trimming is unavoidable, also free `reserve` tokens
@@ -116,8 +121,8 @@ impl NativeEngine {
             return fit_prompt_tokens(tokens, ctx, reserve);
         }
         // at[0]=system, at[1]=first user, at[last]=generation prompt, so at[last-1] starts the
-        // most recent user turn.
-        let head_cap = (limit / 4).clamp(1, 512);
+        // most recent user turn. Keep the full system/tools turn up to half the context budget.
+        let head_cap = (limit / 2).max(1);
         let head_end = at[1].min(head_cap);
         let mut tail_start = at[at.len() - 2];
         if tail_start <= head_end {
@@ -225,6 +230,9 @@ pub struct NativeEngine {
     native_mtp: bool,
     /// Small same-vocabulary model that proposes tokens for batched verification (`OCAK_DRAFT_MODEL`).
     draft: Option<Box<NativeEngine>>,
+    /// DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` sibling or `OCAK_DFLASH_MODEL`).
+    #[cfg(feature = "vulkan")]
+    dflash: Option<crate::dflash::DFlashDrafter>,
     /// Most drafted tokens per verify step (`LOOKUP_MAX_DRAFTS` without a draft model).
     draft_cap: usize,
     pager: RadixPager,
@@ -250,6 +258,13 @@ pub struct NativeEngine {
     /// generation after it stayed short enough not to wrap the sliding-window KV ring.
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
     checkpoints: Checkpoints,
+    /// The executor exports its linear state (`export_linear_state`), so snapshots can be taken; probed at load.
+    linear_export: bool,
+    /// Earlier sequences parked in host memory (Qwen4): a request that cannot use the live state parks it first, and one
+    /// that extends a parked sequence brings it back instead of evaluating its prompt again (`swap_in_parked`).
+    parked: Vec<ParkedSeq>,
+    park_next: usize,
+    park_clock: u64,
     /// Rollbacks done by `rollback_verify` (a generation that stopped right after a verify); read by tests.
     verify_stop_rollbacks: usize,
     prompt_lookup: bool,
@@ -321,21 +336,48 @@ impl NativeEngine {
         } else {
             None
         };
+        let prompt_lookup_on = std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
         let draft_cap = if draft.is_some() {
             match &draft_choice {
                 DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
                 _ => draft_tokens_per_step(),
             }
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+            LOOKUP_MAX_DRAFTS_ADAPTIVE
         } else {
             LOOKUP_MAX_DRAFTS
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
-        crate::exec::set_max_verify(if draft.is_some() { draft_cap + 1 } else { 0 });
+        #[cfg(feature = "vulkan")]
+        let has_dflash =
+            draft.is_none() && !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && crate::dflash::has_dflash_for(&model_path);
+        #[cfg(not(feature = "vulkan"))]
+        let has_dflash = false;
+        let mut draft_cap = draft_cap;
+        crate::exec::set_max_verify(if draft.is_some() {
+            draft_cap + 1
+        } else if has_dflash {
+            16
+        } else if !cfg.is_hybrid && matches!(opts.backend, BackendKind::Vulkan) && prompt_lookup_on {
+            LOOKUP_MAX_DRAFTS_ADAPTIVE + 1
+        } else {
+            0
+        });
         let mut max_ctx = opts.max_ctx.min(cfg.n_ctx_train.max(2048));
-        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, vram_total_free());
+        let free_vram = placement_free_vram(opts.backend);
+        let n_cpu_moe = choose_n_cpu_moe(&g, &cfg.arch, opts.backend, free_vram);
         let mut weight_bytes = g.file_len().saturating_sub(offloaded_expert_bytes(&g, &cfg.arch, n_cpu_moe));
         // Vulkan's generic VkExec uses the Q8 KV layout; HIP keeps packed FP16.
         let generic = !spec.custom_exec;
+        // A dense model too big for VRAM keeps its last layers in host memory anyway, and `VkExec` reserves the
+        // exact KV before placing layers: let the KV push a few more layers out instead of clamping the context
+        // to 2048 (KV capped at a quarter of free VRAM).
+        if matches!(opts.backend, BackendKind::Vulkan) && generic && cfg.moe.is_none() {
+            // Only for weights that spill anyway (with `VkExec`'s 1 GiB reserve): a model that fits keeps its clamp.
+            if let Some(free) = free_vram.filter(|&f| weight_bytes + (1 << 30) > f) {
+                weight_bytes = weight_bytes.min(free - free / 4);
+            }
+        }
         let q8_kv = matches!(opts.backend, BackendKind::Vulkan) && generic;
         // HIP's batch quantized-KV writers pack blocks across the whole row, which matches the per-head readers only
         // when heads are whole 32-value blocks; use FP16 otherwise.
@@ -351,8 +393,9 @@ impl NativeEngine {
             vk_kv_pair_words()
         } else {
             match hip_kv_mode {
-                2 => 14,
-                3 => 10,
+                2 | 4 => 14,
+                3 | 5 => 10,
+                6 => 8,
                 _ => 18,
             }
         };
@@ -369,7 +412,7 @@ impl NativeEngine {
         let mut host_budget = false;
         // Bytes per page of the largest single Vulkan buffer, when that is only part of `page_bytes`.
         let mut vk_buffer_page_bytes: Option<u64> = None;
-        let page_bytes = if cfg.arch == "xing4_0" {
+        let page_bytes = if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
             let x = crate::xing_exec::XingConfig::from_gguf(&g)?;
             let hd = x.kv_rank + x.n_rot;
             // Both GPU pipelines keep the MLA latent cache in VRAM as FP16 (the Vulkan host f32 copy is
@@ -392,6 +435,9 @@ impl NativeEngine {
                 }
                 _ => 0,
             }
+        } else if cfg.arch.starts_with("nemotron_h") {
+            // The executor keeps its own KV for the few attention layers.
+            0
         } else if cfg.arch == "nemochonk" {
             // 8 MQA layers (1 KV head x 256) with tiny KV footprint; NemoChonkVkExec budgets VRAM + GTT MoE directly.
             0
@@ -440,7 +486,7 @@ impl NativeEngine {
             let budget = if host_budget {
                 host_kv_budget()
             } else {
-                vram_kv_budget(weight_bytes)
+                vram_kv_budget(free_vram, weight_bytes)
             };
             if let Some(budget) = budget {
                 let budget = budget.saturating_sub(budget_offset);
@@ -470,21 +516,36 @@ impl NativeEngine {
             n_pages = pages;
             max_ctx = ctx;
         }
+        #[cfg(feature = "vulkan")]
+        let vk_kv_hadamard = matches!(opts.backend, BackendKind::Vulkan)
+            && matches!(
+                ocak_vk::kv_mode(),
+                ocak_vk::KvMode::HQ4 | ocak_vk::KvMode::HK8V4 | ocak_vk::KvMode::HK4V2
+            );
+        #[cfg(not(feature = "vulkan"))]
+        let vk_kv_hadamard = false;
+        let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4..=6);
         let kv_format = if matches!(opts.backend, BackendKind::CpuAvx2) && generic {
             "f32"
         } else if kv_gtt {
-            match kv_pair_words {
-                10 => "q4-gtt",
-                14 => "k8v4-gtt",
+            match (kv_pair_words, kv_hadamard) {
+                (8, true) => "hk4v2-gtt",
+                (10, true) => "hq4-gtt",
+                (10, false) => "q4-gtt",
+                (14, true) => "hk8v4-gtt",
+                (14, false) => "k8v4-gtt",
                 _ => "q8-gtt",
             }
         } else if kv_q8 {
-            match kv_pair_words {
-                10 => "q4",
-                14 => "k8v4",
+            match (kv_pair_words, kv_hadamard) {
+                (8, true) => "hk4v2",
+                (10, true) => "hq4",
+                (10, false) => "q4",
+                (14, true) => "hk8v4",
+                (14, false) => "k8v4",
                 _ => "q8",
             }
-        } else if cfg.arch == "xing4_0" {
+        } else if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
             if host_budget {
                 "mla-f32-host"
             } else {
@@ -492,6 +553,8 @@ impl NativeEngine {
             }
         } else if cfg.arch == "nemochonk" {
             "nemochonk-kv"
+        } else if cfg.arch.starts_with("nemotron_h") {
+            "nemotron-h-kv"
         } else if cfg.arch == "inkling2_loop" {
             "inkling-f16"
         } else {
@@ -508,7 +571,21 @@ impl NativeEngine {
                 None => eprintln!("ocak: LongRoPE factors kept for the requested context (model file shared)"),
             }
         }
-        let mut exec: Box<dyn Executor> = if cfg.arch == "nemochonk" {
+        let mut exec: Box<dyn Executor> = if cfg.arch.starts_with("nemotron_h") {
+            match opts.backend {
+                #[cfg(feature = "vulkan")]
+                BackendKind::Vulkan => match crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx) {
+                    Ok(e) => Box::new(e),
+                    // Mamba2 shapes beyond the Vulkan kernels (head_dim > 64, d_state > 128) run on the CPU.
+                    Err(EngineError::Unsupported(why)) => {
+                        eprintln!("ocak: {why}; using the CPU executor");
+                        Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?)
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ => Box::new(crate::nemotron_h_exec::NemotronHCpuExec::new(Arc::clone(&g), max_ctx)?),
+            }
+        } else if cfg.arch == "nemochonk" {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
                 BackendKind::Vulkan => Box::new(crate::nemochonk_vk::NemoChonkVkExec::new(Arc::clone(&g), max_ctx)?),
@@ -520,12 +597,14 @@ impl NativeEngine {
                 BackendKind::Vulkan => Box::new(crate::qwen4_vk::Qwen4VkExec::new(Arc::clone(&g), max_ctx)?),
                 _ => Box::new(crate::qwen4_exec::Qwen4Exec::new(Arc::clone(&g), max_ctx)?),
             }
-        } else if cfg.arch == "xing4_0" {
+        } else if cfg.arch == "xing4_0" || cfg.arch == "deepseek2" {
             match opts.backend {
                 #[cfg(feature = "hip")]
-                BackendKind::Hip => Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?),
+                BackendKind::Hip if cfg.arch == "xing4_0" => {
+                    Box::new(crate::xing_hip::XingHipExec::new(Arc::clone(&g), max_ctx, n_cpu_moe)?)
+                }
                 #[cfg(not(feature = "hip"))]
-                BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
+                BackendKind::Hip if cfg.arch == "xing4_0" => return Err(EngineError::Backend("hip feature disabled".into())),
                 _ => Box::new(crate::xing_exec::XingExec::new(
                     Arc::clone(&g),
                     opts.backend == BackendKind::Vulkan,
@@ -671,8 +750,23 @@ impl NativeEngine {
                 native_mtp = false;
             }
         }
+        #[cfg(feature = "vulkan")]
+        let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
+            exec.dflash_gpu_shared().and_then(|shared| {
+                let df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
+                exec.set_layer_taps(df.target_layers(), df.sliding_window());
+                draft_cap = df.max_drafts();
+                verify_cap = exec.reserve_verify_state(draft_cap);
+                Some(df)
+            })
+        } else {
+            None
+        };
         let cfg_hybrid = cfg.is_hybrid;
         let rec_ok = cfg_hybrid && rec_budget_bytes() > 0 && exec.supports_recurrent_export();
+        // CPU fallbacks of these executors keep no exportable state: no snapshots (and no prefill split for one).
+        let linear_export =
+            cfg_hybrid && !rec_ok && (turn_snap_arch(&cfg.arch) || cfg.arch == "nemochonk") && exec.export_linear_state()?.is_some();
         let rec_budget = rec_budget_bytes();
         Ok(Self {
             cfg,
@@ -694,10 +788,16 @@ impl NativeEngine {
             swa_solo: None,
             linear_snap: None,
             checkpoints: Checkpoints::from_env(),
+            linear_export,
+            parked: Vec::new(),
+            park_next: 0,
+            park_clock: 0,
             verify_stop_rollbacks: 0,
             verify_cap,
             prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
             draft,
+            #[cfg(feature = "vulkan")]
+            dflash,
             draft_cap,
             max_ctx,
             backend_name,
@@ -814,7 +914,7 @@ impl NativeEngine {
     /// Whether several requests can be decoded together (dense models; hybrid models when the
     /// executor keeps per-sequence recurrent state).
     pub fn supports_multi_slot(&self) -> bool {
-        !self.cfg.is_hybrid || self.exec.supports_hybrid_slots()
+        !self.cfg.is_hybrid || (!self.uses_branch_checkpoints() && self.exec.supports_hybrid_slots())
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent.
@@ -839,6 +939,11 @@ impl NativeEngine {
         self.max_ctx
     }
     /// Tokens the executor's caches hold room for now (`max_ctx` unless they grow on demand).
+    /// Running totals of the routed-expert VRAM caches since load (None without one).
+    pub fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        self.exec.expert_cache_totals()
+    }
+
     pub fn kv_capacity(&self) -> usize {
         self.exec.kv_capacity().unwrap_or(self.max_ctx)
     }
@@ -993,6 +1098,11 @@ impl NativeEngine {
     }
 
     pub fn clear_kv(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Some(df) = self.dflash.as_mut() {
+            df.reset();
+        }
+        let _ = self.exec.take_layer_taps();
         if let Some(path) = self.kv_cache_path.clone() {
             eprintln!("ocak: saving KV cache to {}", path.display());
             if let Err(e) = self.save_kv_cache(&path) {
@@ -1004,9 +1114,35 @@ impl NativeEngine {
         self.linear_cached.clear();
         self.linear_snap = None;
         self.checkpoints.clear();
+        for p in std::mem::take(&mut self.parked) {
+            self.exec.drop_parked(p.id);
+        }
         self.pager_epoch = self.pager_epoch.wrapping_add(1);
         self.kv_cache_loaded = false;
         self.kv_file = None;
+    }
+
+    /// Capacity and grace period (ms) for returning a grown context to its base once the batch
+    /// loop drains. `None` when the executor does not shrink on idle or a KV cache file is in use.
+    pub fn idle_shrink_target(&self) -> Option<(usize, u64)> {
+        // A pending prompt owns the working state. Never discard it or a file-backed cache.
+        if self.hybrid_pending || self.kv_cache_path.is_some() {
+            return None;
+        }
+        self.exec.idle_shrink_target()
+    }
+
+    /// After all slots have been released, drop reusable KV/prefix state and return a grown
+    /// context to its base. Call only when no sequence or prompt is live: shrinking reallocates KV,
+    /// and no page, snapshot or parked state may outlive the old contents.
+    pub fn release_idle_context(&mut self) -> Result<bool, EngineError> {
+        let Some((target, _)) = self.idle_shrink_target() else {
+            return Ok(false);
+        };
+        // Reuse normal invalidation, including draft state, layer taps and the pager epoch.
+        self.clear_kv();
+        self.exec.reserve_context(0, true)?;
+        Ok(self.kv_capacity() == target)
     }
 
     /// Allocates `n` KV pages, releasing the ones already taken if the pool runs out.
@@ -1241,7 +1377,11 @@ impl NativeEngine {
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
         let (cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
-            // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here.
+            // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here (the live one
+            // is parked first where the executor can).
+            if !self.rec_ok {
+                self.park_live()?;
+            }
             (0, Vec::new())
         } else if has_images {
             let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
@@ -1260,24 +1400,7 @@ impl NativeEngine {
             self.pager.release(&pages);
             return Err(e);
         }
-        // Disk restoration requires the target capacity. Never overwrite an active memory hit.
-        let mut cache_n = cache_n;
-        if cache_n == 0
-            && !has_images
-            && !self.rec_ok
-            && self.cfg.arch == "qwen4exp"
-            && self.checkpoints.enabled()
-            && std::env::var_os("OCAK_NO_LINEAR_SNAP").is_none()
-        {
-            if let Some((n, blob)) = self.exec.restore_project(&tokens)? {
-                self.checkpoints.insert(&tokens[..n], blob);
-                cache_n = n;
-                if let Some((end, tail)) = self.exec.restore_project_tail(n, &tokens)? {
-                    self.checkpoints.insert(&tokens[..end], tail);
-                    cache_n = end;
-                }
-            }
-        }
+        let cache_n = self.resume_project(&tokens, cache_n, has_images)?;
         let ensure_page = |pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize| -> Result<(), EngineError> {
             let need = pos / PAGE_TOKENS + 1;
             while pages.len() < need {
@@ -1298,6 +1421,7 @@ impl NativeEngine {
         if let Some(m) = &mut self.mtp {
             m.reset();
         }
+        let _ = self.exec.take_layer_taps();
         let t_prefill = Instant::now();
         let prompt_len = tokens.len();
         if prompt_len > 0 {
@@ -1355,11 +1479,11 @@ impl NativeEngine {
             // Keep the assistant boundary and optionally a nearby document checkpoint.
             let linear_snap_at = self.linear_snap_point(&tokens, cache_n, has_images);
             let project_at = linear_snap_at
-                .filter(|_| self.checkpoints.enabled())
+                .filter(|_| self.uses_branch_checkpoints())
                 .and_then(|k| self.exec.project_boundary(k, cache_n));
             let anchor = project_at.or_else(|| {
                 linear_snap_at
-                    .filter(|_| self.checkpoints.enabled())
+                    .filter(|_| self.uses_branch_checkpoints())
                     .and_then(|k| Checkpoints::anchor(k, cache_n))
             });
             if let Some(k) = linear_snap_at {
@@ -1409,28 +1533,8 @@ impl NativeEngine {
                         self.store_snapshot(&tokens, seg_end);
                     }
                     if linear_snap_at == Some(seg_end) || anchor == Some(seg_end) {
-                        let started = Instant::now();
-                        let result = self.exec.export_linear_state();
-                        if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
-                            eprintln!("[q4-ms] save pos={seg_end} ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
-                        }
-                        match result {
-                            Ok(Some(blob)) if self.checkpoints.enabled() => {
-                                if project_at == Some(seg_end) {
-                                    if let Err(e) = self.exec.save_project(&tokens[..seg_end], &blob) {
-                                        self.pager.release(&pages);
-                                        return Err(e);
-                                    }
-                                }
-                                if let Some(base) = project_at.filter(|&b| b < seg_end && linear_snap_at == Some(seg_end)) {
-                                    if let Err(e) = self.exec.save_project_tail(base, &tokens[..seg_end], &blob) {
-                                        self.pager.release(&pages);
-                                        return Err(e);
-                                    }
-                                }
-                                self.checkpoints.insert(&tokens[..seg_end], blob);
-                            }
-                            Ok(b) => mid_snap = b.map(|b| (tokens[..seg_end].to_vec(), b)),
+                        match self.capture_turn(&tokens[..seg_end], project_at, linear_snap_at) {
+                            Ok(snapshot) => mid_snap = snapshot,
                             Err(e) => {
                                 self.pager.release(&pages);
                                 return Err(e);
@@ -1456,7 +1560,7 @@ impl NativeEngine {
                 }
             }
         }
-        let pending_snap = if !has_images && !self.rec_ok && self.cfg.arch == "inkling2_loop" && prompt_len > 1 {
+        let pending_snap = if !has_images && !self.rec_ok && end_snap_arch(&self.cfg.arch) && prompt_len > 1 {
             match self.exec.export_linear_state() {
                 Ok(b) => b.map(|b| (tokens[..prompt_len].to_vec(), b)),
                 Err(e) => {
@@ -1468,6 +1572,36 @@ impl NativeEngine {
             mid_snap
         };
         let mut eval_len = prompt_len;
+        #[cfg(feature = "vulkan")]
+        let mut use_dflash = if let Some(df) = self.dflash.as_mut() {
+            let taps = self.exec.take_layer_taps();
+            let feat_dim = df.target_layers().len() * self.cfg.n_embd;
+            let n_tapped = taps.len().checked_div(feat_dim).unwrap_or(0);
+            let prefix_ok = df.try_reuse_prefix(&tokens[..cache_n]);
+            if !has_images
+                && !req.json_mode
+                && req.thinking.is_none()
+                && req.logprobs.is_none()
+                && self.verify_cap > 0
+                && prefix_ok
+                && n_tapped > 0
+            {
+                let pos0 = prompt_len.saturating_sub(n_tapped);
+                match df.inject(&taps, &tokens[pos0..pos0 + n_tapped], pos0, n_tapped) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("ocak: dflash inject failed ({e}); disabling for this turn");
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let mut use_dflash = false;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_eval_n = prompt_len - cache_n;
         let live_stats = Self::live_stats_enabled();
@@ -1572,10 +1706,10 @@ impl NativeEngine {
             && !req.json_mode
             && req.thinking.is_none()
             && req.logprobs.is_none()
-            && (self.prompt_lookup || use_draft)
+            && (self.prompt_lookup || use_draft || use_dflash)
             && self.verify_cap > 0;
         let mut lookup_cap = self.draft_cap.min(self.verify_cap);
-        if !use_draft {
+        if !use_draft && !use_dflash {
             if let Some(cap) = std::env::var("OCAK_LOOKUP_DRAFTS").ok().and_then(|v| v.parse::<usize>().ok()) {
                 lookup_cap = lookup_cap.min(cap);
             }
@@ -1583,6 +1717,7 @@ impl NativeEngine {
         let profile_experts = std::env::var("OCAK_EXPERT_PROFILE").is_ok_and(|v| v == "1");
         let mut next_snapshot = 0;
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
+        let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
@@ -1661,8 +1796,53 @@ impl NativeEngine {
                 finish = FinishReason::Cancelled;
                 break;
             }
-            if gen_tokens.len() >= req.max_tokens || tokens.len() >= self.max_ctx {
+            if gen_tokens.len() >= req.max_tokens {
                 break;
+            }
+            if tokens.len() >= self.max_ctx {
+                let shift_on = std::env::var("OCAK_CONTEXT_SHIFT").map(|v| v != "0").unwrap_or(true);
+                if !shift_on || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
+                    break;
+                }
+                // Context shifting: keep the head (system prompt / BOS) plus the most recent ~3/4 of
+                // the window, drop ~1/4 of the oldest middle tokens, reset KV pages, and re-prefill so
+                // long chats and agent loops continue seamlessly instead of truncating at `max_ctx`.
+                let keep_head = (self.max_ctx / 8).clamp(4, 256);
+                let drop_n = (self.max_ctx / 4).max(16);
+                let tail_start = (keep_head + drop_n).min(tokens.len().saturating_sub(1));
+                let mut shifted = Vec::with_capacity(self.max_ctx);
+                shifted.extend_from_slice(&tokens[..keep_head]);
+                shifted.extend_from_slice(&tokens[tail_start..]);
+                let dropped = tokens.len() - shifted.len();
+                eprintln!(
+                    "ocak: context shift at {} tokens (dropped {dropped}, kept head={keep_head} + tail={})",
+                    tokens.len(),
+                    shifted.len() - keep_head
+                );
+                self.pager.release(&pages);
+                pages.clear();
+                for p in 0..shifted.len() {
+                    if let Err(e) = ensure_page(&mut self.pager, &mut pages, p) {
+                        self.pager.release(&pages);
+                        return Err(e);
+                    }
+                }
+                if let Err(e) = self.exec.forward_batch(
+                    &shifted,
+                    0,
+                    &pages,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                ) {
+                    self.pager.release(&pages);
+                    return Err(e);
+                }
+                logits_buf.copy_from_slice(self.exec.logits());
+                eval_len = shifted.len();
+                tokens = shifted;
+                continue 'gen;
             }
 
             let pos = tokens.len() - 1;
@@ -1685,7 +1865,7 @@ impl NativeEngine {
             // falls through (chain or verify unavailable): the 2-token path reuses it instead of
             // drafting the same pair again at the next slot.
             let mut pre_draft: Option<u32> = None;
-            let limit = if use_lookup && !use_draft {
+            let limit = if use_lookup && !use_draft && !use_dflash {
                 lookup_cap.min(self.exec.lookup_limit())
             } else {
                 lookup_cap
@@ -1701,14 +1881,35 @@ impl NativeEngine {
             if (use_mtp && nd >= 2) || lookup_now {
                 let t0 = Instant::now();
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
+                let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
                 if lookup_now {
-                    let k = limit
+                    let eff_cap = if !use_dflash && !use_draft { lk_k } else { lookup_cap };
+                    let k = eff_cap
+                        .min(limit)
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
-                    drafts = match self.draft.as_mut() {
-                        Some(d) => d.draft_tokens(&tokens, k),
-                        None => lookup_draft(&tokens, k),
-                    };
+                    #[cfg(feature = "vulkan")]
+                    if use_dflash {
+                        if let Some(df) = self.dflash.as_mut() {
+                            let dtemp = if verify_greedy { 0.0 } else { req.sampler.temperature };
+                            match df.draft_sampled(next_tok, pos, k, dtemp) {
+                                Ok((d, dists)) => {
+                                    drafts = d;
+                                    draft_dists = dists;
+                                }
+                                Err(e) => {
+                                    eprintln!("ocak: dflash draft failed ({e}); disabling for this turn");
+                                    use_dflash = false;
+                                }
+                            }
+                        }
+                    }
+                    if !use_dflash {
+                        drafts = match self.draft.as_mut() {
+                            Some(d) => d.draft_tokens(&tokens, k),
+                            None => lookup_draft(&tokens, k),
+                        };
+                    }
                 } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
                     mtp_pos += 1;
                     drafts.push(d);
@@ -1751,16 +1952,19 @@ impl NativeEngine {
                                 lk_total_drafted += nd;
                             }
                             let mut acc = 0usize;
-                            // Token chosen at position acc (argmax, or a sample from its logits).
-                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> u32 {
+                            // Token chosen at position acc (argmax, rejection-sampled against DFlash Q, or target sample).
+                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> (u32, bool) {
                                 if verify_greedy {
-                                    v[i]
+                                    (v[i], v[i] == drafts[i])
+                                } else if i < draft_dists.len() {
+                                    sampler.verify_draft(&mut ls[i], drafts[i], &draft_dists[i])
                                 } else {
-                                    sampler.sample(&mut ls[i])
+                                    let tok = sampler.sample(&mut ls[i]);
+                                    (tok, tok == drafts[i])
                                 }
                             };
-                            let mut chosen = pick(&mut ls, 0, &mut sampler);
-                            while acc < nd && chosen == drafts[acc] {
+                            let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler);
+                            while acc < nd && accepted {
                                 if acc >= 1 {
                                     chain_ema = 0.9 * chain_ema + 0.1;
                                 }
@@ -1830,19 +2034,43 @@ impl NativeEngine {
                                 }
                                 acc += 1;
                                 if acc < nd {
-                                    chosen = pick(&mut ls, acc, &mut sampler);
+                                    (chosen, accepted) = pick(&mut ls, acc, &mut sampler);
                                 }
                             }
                             if lookup_now {
                                 lk_total_accepted += acc;
-                                if acc == 0 {
-                                    // A rejected proposal turned a fast decode step into a verify
-                                    // step: back off exponentially (4..32 steps) while they keep missing.
-                                    lk_miss += 1;
-                                    lk_cool = 2u32 << lk_miss.min(4);
-                                } else {
-                                    lk_miss = 0;
-                                    lk_cool = 0;
+                                if !use_dflash {
+                                    if acc == 0 {
+                                        // A rejected proposal turned a fast decode step into a verify
+                                        // step: back off exponentially (4..32 steps) while they keep missing.
+                                        lk_miss += 1;
+                                        lk_cool = 2u32 << lk_miss.min(4);
+                                        lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
+                                    } else {
+                                        lk_miss = 0;
+                                        lk_cool = 0;
+                                        if !use_draft {
+                                            if acc == nd {
+                                                lk_k = (lk_k + 2).min(lookup_cap);
+                                            } else {
+                                                lk_k = (acc + 1).clamp(LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1), lookup_cap);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(feature = "vulkan")]
+                            if use_dflash {
+                                if let Some(df) = self.dflash.as_mut() {
+                                    let taps = self.exec.take_layer_taps();
+                                    let feat_dim = df.target_layers().len() * self.cfg.n_embd;
+                                    let committed = acc + 1;
+                                    if taps.len() >= committed * feat_dim {
+                                        if let Err(e) = df.inject(&taps[..committed * feat_dim], &vtoks[..committed], pos, committed) {
+                                            eprintln!("ocak: dflash inject failed ({e}); disabling");
+                                            use_dflash = false;
+                                        }
+                                    }
                                 }
                             }
                             if acc >= 1 && acc < nd {
@@ -2126,15 +2354,22 @@ impl NativeEngine {
             }
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
-        } else if !self.rec_ok && matches!(self.cfg.arch.as_str(), "xing4_0" | "inkling2_loop" | "qwen4exp") {
+        } else if !self.rec_ok && self.linear_reuse() {
             // A failed rollback leaves the live state past the kept tokens: offer only the prompt snapshot.
             if !linear_dirty {
                 self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
             }
             // The sliding-window ring is only intact for the snapshot position while the generation
             // stayed within its slack (n_swa + 16 + chunk; 256 is below every executor's).
-            if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch == "qwen4exp" {
-                self.linear_snap = pending_snap;
+            // A request that resumed at (or rewrote) the previous turn-start snapshot's prefix, but took no snapshot
+            // of its own, keeps that one: the position-indexed KV below it holds the same tokens again. Regenerating
+            // a reply sends the same prompt, which resumes at the snapshot and so has no later point to take.
+            let keep = self
+                .linear_snap
+                .take()
+                .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.len() >= st.len() && tokens[..st.len()] == st[..]);
+            if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch != "inkling2_loop" {
+                self.linear_snap = pending_snap.or(keep);
             }
         }
         self.pager.release(&pages);
@@ -2432,8 +2667,14 @@ impl NativeEngine {
             let pm = self.pager.match_prefix(&cache_keys[..cache_keys.len().saturating_sub(1)]);
             Ok((pm.matched_tokens, pm.pages))
         } else {
-            self.match_prefix_for_prompt(&tokens)
+            self.match_prefix_for_slot(&tokens)
         };
+        // The slot takes the working state with it after the prefill (`slot_state_save` exchanges handles) and leaves a
+        // fresh one: no in-place or turn-start resume point describes the working state after that.
+        if self.cfg.is_hybrid && !self.rec_ok {
+            self.linear_cached.clear();
+            self.linear_snap = None;
+        }
         let (cache_n, mut pages) = match matched {
             Ok(v) => v,
             Err(e) => {
@@ -2555,6 +2796,12 @@ impl NativeEngine {
     /// A non-hybrid half-evaluated prompt lives only in its own KV pages. A hybrid one also owns the executor's
     /// working recurrent state (multi-slot decode uses the per-slot state buffers instead), so at most one may be
     /// pending at a time: see `chunked_prefill_exclusive`.
+    /// Whether `req` has to run on the single-request path (`generate`): image requests on hybrid models, whose slot
+    /// path is text-only.
+    pub fn needs_solo(&self, req: &GenRequest) -> bool {
+        self.cfg.is_hybrid && !req.images.is_empty()
+    }
+
     pub fn can_chunk_prefill(&self, req: &GenRequest) -> bool {
         req.images.is_empty() && self.supports_multi_slot() && !self.hybrid_pending
     }
@@ -2880,6 +3127,12 @@ impl NativeEngine {
     pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
         slot.drain_tail();
         if let Some(id) = slot.rec_slot.take() {
+            // Error cleanup can close unfinished slots with partially updated recurrent state.
+            if slot.pager_epoch == self.pager_epoch && slot.done && self.slot_parking_enabled() {
+                if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len) {
+                    eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
+                }
+            }
             self.release_rec_slot(id);
         }
         // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
@@ -3173,12 +3426,15 @@ fn build_draft_model(path: &Path, target_tok: &Tokenizer, opts: &EngineOptions) 
     Ok(Box::new(d))
 }
 
-/// Most drafted tokens per prompt-lookup step (the batched verify handles up to 4 positions).
+/// Default drafted tokens per prompt-lookup step (and starting length for adaptive lookup).
 const LOOKUP_MAX_DRAFTS: usize = 3;
+/// Peak drafted tokens per adaptive prompt-lookup step on pure-attention Vulkan models
+/// (`1 + 7 = 8` fits in a single `qmv_q8` / `qmvm` `MAXB = 8` pass with 0 recurrent snapshot VRAM).
+const LOOKUP_MAX_DRAFTS_ADAPTIVE: usize = 7;
 
 /// Prompt-lookup draft: finds the most recent earlier occurrence of the longest suffix n-gram
-/// (4-gram first for precision on repetitive code/JSON, falling back to 3-gram; shorter matches are
-/// too noisy) of `tokens` and returns up to `k` tokens that followed it.
+/// (6-gram, then 4-gram for precision on repetitive code/JSON, falling back to 3-gram; shorter
+/// matches are too noisy) of `tokens` and returns up to `k` tokens that followed it.
 fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
     const WINDOW: usize = 32 * 1024;
     let len = tokens.len();
@@ -3186,7 +3442,7 @@ fn lookup_draft(tokens: &[u32], k: usize) -> Vec<u32> {
         return Vec::new();
     }
     let lo = len.saturating_sub(WINDOW);
-    for n in [4usize, 3usize] {
+    for n in [6usize, 4usize, 3usize] {
         if len < n + 1 {
             continue;
         }
@@ -3277,6 +3533,111 @@ impl NativeEngine {
 // ---------------------------------------------------------------------------------------------
 
 type SnapKey = (u64, u64);
+
+/// A sequence parked in host memory (`NativeEngine::park_live`): its id in the executor, its valid length, the tokens
+/// its live state holds (in-place resume) and its turn-start snapshot.
+struct ParkedSeq {
+    id: usize,
+    len: usize,
+    tokens: Vec<u32>,
+    snap: Option<(Vec<u32>, Vec<u8>)>,
+    used: u64,
+    /// A finished slot's full sequence (token history + recurrent state), not the solo working state.
+    slot: bool,
+}
+
+/// Most sequences kept in host memory (`OCAK_PARK_SEQS`, default 4; 0 turns parking off).
+fn park_max() -> usize {
+    std::env::var("OCAK_PARK_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+}
+
+/// Shortest sequence worth parking (`OCAK_PARK_MIN`, default 256 tokens): a shorter one costs little to evaluate again.
+fn park_min() -> usize {
+    std::env::var("OCAK_PARK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+}
+
+/// Reuse a finished slot's full sequence when a later concurrent request extends the same token history.
+/// Opt-in: keeping these host/GTT snapshots has a cost even when the prefix is never reused.
+fn slot_prefix_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_QWEN4_SLOT_PREFIX").is_ok_and(|v| v == "1"))
+}
+
+/// A stop, cancellation or length limit can leave a sampled token that never went through forward.
+/// Never truncate to the working set's capacity: it can differ from the slot's, and recurrent state cannot rewind.
+fn evaluated_history(tokens: &[u32], eval_len: usize, min: usize) -> Option<&[u32]> {
+    tokens.get(..eval_len).filter(|t| !t.is_empty() && t.len() >= min)
+}
+
+/// Qwen4 load/save swap handles. Restore the working set even on allocation refusal or copy failure.
+fn copy_slot_to_host(exec: &mut dyn Executor, slot: usize, id: usize, len: usize) -> Result<bool, EngineError> {
+    exec.slot_state_load(slot)?;
+    let result = exec.park_sequence(id, len);
+    exec.slot_state_save(slot)?;
+    result
+}
+
+/// Longest parked slot whose exact token history is a prefix of `tokens`. Matching the whole history (not a
+/// hash) keeps a mid-conversation edit from silently reusing a state that describes different tokens.
+fn slot_park_match(parked: &[ParkedSeq], tokens: &[u32]) -> Option<(usize, usize)> {
+    let limit = tokens.len().saturating_sub(1);
+    parked
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.slot)
+        .filter_map(|(i, p)| {
+            let n = p.tokens.len();
+            (n > 0 && n <= limit && tokens[..n] == p.tokens[..]).then_some((n, i))
+        })
+        .max_by_key(|&(n, _)| n)
+}
+
+/// At slot close no solo swap is in progress, so all occupied indices are visible in the LRU.
+fn vacant_park_id(parked: &[ParkedSeq]) -> usize {
+    (0..parked.len())
+        .find(|&id| parked.iter().all(|p| p.id != id))
+        .unwrap_or(parked.len())
+}
+
+/// Least recently used parked entry, shared by solo and slot snapshots under `OCAK_PARK_SEQS`.
+fn parked_lru_index(parked: &[ParkedSeq]) -> Option<usize> {
+    parked.iter().enumerate().min_by_key(|(_, p)| p.used).map(|(i, _)| i)
+}
+
+/// Tokens of `prompt` a sequence can resume from: its whole live sequence when the prompt extends it, else its turn-start
+/// snapshot when the prompt extends that (both at most `limit`, so one token is left to evaluate).
+fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], limit: usize) -> usize {
+    let extends = |t: &[u32]| !t.is_empty() && t.len() <= limit && prompt[..t.len()] == *t;
+    if extends(live) {
+        live.len()
+    } else {
+        snap.map_or(0, |(t, _)| if extends(t) { t.len() } else { 0 })
+    }
+}
+
+/// Shortest prefix (tokens before the final turn) worth a turn-start snapshot (`linear_snap_point`).
+fn linear_snap_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_LINEAR_SNAP_MIN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(256)
+            .max(16)
+    })
+}
+
+/// Linear-state executors (ChatML templates) that keep the state taken at the start of the prompt's final
+/// `<|im_start|>` turn (`linear_snap_point`): the next chat turn re-renders the generation header, not the text before.
+fn turn_snap_arch(arch: &str) -> bool {
+    arch == "qwen4exp" || arch.starts_with("nemotron_h")
+}
+
+/// Linear-state executors that keep the state at the end of the prompt: Inkling, and NemoChonk, whose `[INST] .. [/INST]`
+/// prompt is a prefix of the next turn's.
+fn end_snap_arch(arch: &str) -> bool {
+    arch == "inkling2_loop" || arch == "nemochonk"
+}
 
 fn rec_budget_bytes() -> usize {
     let mb = std::env::var("OCAK_REC_SNAP_MB")
@@ -3522,7 +3883,27 @@ impl NativeEngine {
                 let start = sp.start as i64 + delta_at(sp.start);
                 let cols = img.grid.1;
                 let range = (pos - sp.start)..img.main.len();
-                let embds: Vec<&[f32]> = range.clone().map(|i| img.main[i].as_slice()).collect();
+                // Muse Glimmer RMS-normalises every input row, image embeddings included (the executors apply the
+                // norm only after a token lookup).
+                let normed: Vec<Vec<f32>> = if self.cfg.embd_norm {
+                    let eps = self.cfg.eps;
+                    range
+                        .clone()
+                        .map(|i| {
+                            let r = &img.main[i];
+                            let ms = r.iter().map(|v| v * v).sum::<f32>() / r.len().max(1) as f32;
+                            let inv = 1.0 / (ms + eps).sqrt();
+                            r.iter().map(|v| v * inv).collect()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let embds: Vec<&[f32]> = if self.cfg.embd_norm {
+                    normed.iter().map(|v| v.as_slice()).collect()
+                } else {
+                    range.clone().map(|i| img.main[i].as_slice()).collect()
+                };
                 let ds: Vec<Vec<&[f32]>> = range
                     .clone()
                     .map(|i| img.deepstack.iter().map(|t| t[i].as_slice()).collect())
@@ -3650,62 +4031,218 @@ impl NativeEngine {
         }
     }
 
-    /// Position at which a Qwen4 request snapshots its linear state: the start of the last `<|im_start|>` turn
-    /// (the generation prompt), if it lies inside the part still to be evaluated.
+    /// Hybrid executors without paged recurrent snapshots that keep their live state (and one snapshot) for the next
+    /// request to resume from. Nemotron-H and NemoChonk only on executors that export their state (the Vulkan ones).
+    fn linear_reuse(&self) -> bool {
+        match self.cfg.arch.as_str() {
+            "xing4_0" | "deepseek2" | "inkling2_loop" | "qwen4exp" => true,
+            a => (turn_snap_arch(a) || end_snap_arch(a)) && self.linear_export,
+        }
+    }
+
+    /// Position at which a Qwen4 / Nemotron-H request snapshots its linear state: the start of the last
+    /// `<|im_start|>` turn (the generation prompt), if it lies inside the part still to be evaluated.
     fn linear_snap_point(&self, tokens: &[u32], cache_n: usize, has_images: bool) -> Option<usize> {
-        if has_images || self.rec_ok || self.cfg.arch != "qwen4exp" || std::env::var("OCAK_NO_LINEAR_SNAP").is_ok() {
+        if has_images
+            || self.rec_ok
+            || !self.linear_export
+            || !turn_snap_arch(&self.cfg.arch)
+            || std::env::var("OCAK_NO_LINEAR_SNAP").is_ok()
+        {
             return None;
         }
         let marker = self.tokenizer.token_id("<|im_start|>")?;
         let k = tokens.iter().rposition(|&t| t == marker)?;
-        (k >= 16 && k > cache_n && k + 1 < tokens.len()).then_some(k)
+        // Taking the state there splits the prefill, an extra pass over the weights (~0.15-0.2 s on a 12 GB card
+        // with host-resident experts), which only a later turn with a longer shared prefix pays back.
+        (k >= linear_snap_min() && k > cache_n && k + 1 < tokens.len()).then_some(k)
+    }
+
+    /// Parks the live sequence (if it is worth keeping) and brings back a parked one that `tokens` extend further than
+    /// the live one, so `match_prefix_for_prompt` then resumes from it as from the live state.
+    fn swap_in_parked(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
+        if park_max() == 0 || !self.exec.supports_hybrid_slots() {
+            return Ok(());
+        }
+        let limit = tokens.len().saturating_sub(1);
+        let live_n = resume_len(&self.linear_cached, self.linear_snap.as_ref(), tokens, limit);
+        let best = self
+            .parked
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.slot)
+            .map(|(i, p)| (resume_len(&p.tokens, p.snap.as_ref(), tokens, limit), i))
+            .max()
+            .filter(|&(n, _)| n > live_n);
+        if best.is_none() && live_n > 0 {
+            return Ok(());
+        }
+        // The prompt does not continue the live sequence: it is about to be overwritten. The parked one to resume
+        // leaves the list first, so parking the live one cannot evict it.
+        let resume = best.map(|(_, i)| self.parked.remove(i));
+        self.park_live()?;
+        if let Some(p) = resume {
+            if self.exec.unpark_sequence(p.id)? {
+                eprintln!("ocak: resumed a parked {}-token sequence from host memory", p.len);
+                self.linear_cached = p.tokens;
+                self.linear_snap = p.snap;
+            } else {
+                self.linear_cached.clear();
+                self.linear_snap = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the live sequence into host memory (dropping the least recently used parked one past `OCAK_PARK_SEQS`).
+    fn park_live(&mut self) -> Result<(), EngineError> {
+        let len = self.linear_cached.len().max(self.linear_snap.as_ref().map_or(0, |(t, _)| t.len()));
+        if park_max() == 0 || !self.exec.supports_hybrid_slots() || len < park_min() {
+            return Ok(());
+        }
+        let tokens = std::mem::take(&mut self.linear_cached);
+        let snap = self.linear_snap.take();
+        self.park_clock += 1;
+        if let Some(p) = self
+            .parked
+            .iter_mut()
+            .find(|p| !p.slot && p.tokens == tokens && p.snap.as_ref().map(|s| &s.0) == snap.as_ref().map(|s| &s.0))
+        {
+            p.used = self.park_clock;
+            return Ok(());
+        }
+        self.evict_parked();
+        let id = self.park_next;
+        self.park_next += 1;
+        if self.exec.park_sequence(id, len)? {
+            self.parked.push(ParkedSeq {
+                id,
+                len,
+                tokens,
+                snap,
+                used: self.park_clock,
+                slot: false,
+            });
+            eprintln!(
+                "ocak: parked a {len}-token sequence in host memory ({} parked, {} MiB)",
+                self.parked.len(),
+                self.exec.parked_bytes() >> 20
+            );
+        }
+        Ok(())
+    }
+
+    /// Drops the least recently used parked snapshot. Solo and slot snapshots share one budget.
+    fn evict_parked(&mut self) {
+        while self.parked.len() >= park_max() {
+            let Some(i) = parked_lru_index(&self.parked) else { break };
+            let old = self.parked.remove(i);
+            self.exec.drop_parked(old.id);
+        }
+    }
+
+    fn slot_parking_enabled(&self) -> bool {
+        slot_prefix_enabled() && self.cfg.arch == "qwen4exp" && self.exec.supports_hybrid_slots() && park_max() > 0
+    }
+
+    /// Brings the longest parked slot sequence whose token history `tokens` extends back into the
+    /// working state. `finish_slot_open` then swaps that state into the newly acquired slot.
+    fn swap_in_slot_parked(&mut self, tokens: &[u32]) -> Result<Option<usize>, EngineError> {
+        if !self.slot_parking_enabled() {
+            return Ok(None);
+        }
+        let Some((n, i)) = slot_park_match(&self.parked, tokens) else {
+            return Ok(None);
+        };
+        // Protect the hit from eviction while preserving a live solo conversation before overwriting it.
+        let p = self.parked.remove(i);
+        if let Err(e) = self.park_live() {
+            self.parked.push(p);
+            return Err(e);
+        }
+        if self.exec.unpark_sequence(p.id)? {
+            eprintln!("ocak: reused a parked {n}-token slot sequence");
+            Ok(Some(n))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Slot-path prefix lookup: exact token history first, then the ordinary solo/radix path.
+    fn match_prefix_for_slot(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
+        if let Some(n) = self.swap_in_slot_parked(tokens)? {
+            return Ok((n, Vec::new()));
+        }
+        self.match_prefix_for_prompt(tokens)
+    }
+
+    /// Saves a finished slot's evaluated sequence into the shared host/GTT parked LRU.
+    fn park_slot_state(&mut self, id: usize, tokens: &[u32], eval_len: usize) -> Result<(), EngineError> {
+        let Some(tokens) = evaluated_history(tokens, eval_len, park_min()) else {
+            return Ok(());
+        };
+        let len = tokens.len();
+        self.park_clock = self.park_clock.wrapping_add(1);
+        if let Some(p) = self.parked.iter_mut().find(|p| p.slot && p.tokens == tokens) {
+            p.used = self.park_clock;
+            return Ok(());
+        }
+        // Recycle vacant executor indices rather than growing its sparse vector on every slot close.
+        let park_id = vacant_park_id(&self.parked);
+        self.park_next = self.park_next.max(park_id + 1);
+        if copy_slot_to_host(self.exec.as_mut(), id, park_id, len)? {
+            self.evict_parked();
+            self.parked.push(ParkedSeq {
+                id: park_id,
+                len,
+                tokens: tokens.to_vec(),
+                snap: None,
+                used: self.park_clock,
+                slot: true,
+            });
+            eprintln!("ocak: parked a {len}-token slot sequence for prefix reuse");
+        }
+        Ok(())
     }
 
     fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
+            // A fork checkpoint refers to the live KV buffer. Parking swaps that buffer.
+            if !self.uses_branch_checkpoints() {
+                self.swap_in_parked(tokens)?;
+            }
             let cached = std::mem::take(&mut self.linear_cached);
             let snap = self.linear_snap.take();
             let limit = tokens.len().saturating_sub(1);
             let lcp = cached.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-            if self.cfg.arch == "qwen4exp" && self.checkpoints.enabled() {
-                let checkpoint = self.checkpoints.select(tokens);
-                if lcp > 0 && lcp == cached.len() {
-                    return Ok((lcp, Vec::new()));
-                }
-                if let Some((n, blob)) = checkpoint {
-                    let started = Instant::now();
-                    let restored = self.exec.import_linear_state(blob)?;
-                    if std::env::var_os("OCAK_QWEN4_TIMINGS").is_some() {
-                        eprintln!(
-                            "[q4-ms] restore pos={n} bytes={} ms={:.3}",
-                            blob.len(),
-                            started.elapsed().as_secs_f64() * 1000.
-                        );
-                    }
-                    if restored {
-                        return Ok((n, Vec::new()));
-                    }
-                }
-                self.checkpoints.clear();
-                self.exec.reset_recurrent()?;
-                return Ok((0, Vec::new()));
+            if self.uses_branch_checkpoints() {
+                return self.resume_branch(tokens, lcp, cached.len());
             }
-            if matches!(self.cfg.arch.as_str(), "inkling2_loop" | "qwen4exp") && !(lcp > 0 && lcp == cached.len()) {
+            if (end_snap_arch(&self.cfg.arch) || turn_snap_arch(&self.cfg.arch)) && !(lcp > 0 && lcp == cached.len()) {
                 // The next chat turn re-renders the previous reply, so it rarely extends the whole previous
                 // sequence; it does extend the previous prompt, whose end-of-prefill state was kept.
-                if let Some((st, blob)) = snap {
+                if let Some((st, blob)) = &snap {
                     let n = st.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-                    if n > 0 && n == st.len() && self.exec.import_linear_state(&blob)? {
+                    if n > 0 && n == st.len() && self.exec.import_linear_state(blob)? {
+                        if turn_snap_arch(&self.cfg.arch) {
+                            self.linear_snap = snap;
+                        }
                         return Ok((n, Vec::new()));
                     }
                 }
+            }
+            // A turn-start snapshot stays valid while this request's tokens start with its own: the position-indexed
+            // KV below it is rewritten with the same tokens (offered again at the end of `generate`). Anything else
+            // overwrites that KV, also when the request fails halfway.
+            if turn_snap_arch(&self.cfg.arch) {
+                self.linear_snap = snap.filter(|(st, _)| tokens.len() >= st.len() && tokens[..st.len()] == st[..]);
             }
             // Xing's cache is pure per-position KV, so any common prefix resumes. Inkling also carries conv
             // histories and a sliding-window ring that only match the end of the previous sequence.
             let usable = match self.cfg.arch.as_str() {
-                "xing4_0" => lcp,
-                "inkling2_loop" | "qwen4exp" if lcp == cached.len() => lcp,
+                "xing4_0" | "deepseek2" => lcp,
+                a if lcp == cached.len() && (end_snap_arch(a) || turn_snap_arch(a)) && self.linear_reuse() => lcp,
                 _ => 0,
             };
             if usable > 0 {
@@ -3841,14 +4378,37 @@ fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, free_vram: O
     let derived = (0..=n_layers)
         .find(|&n| g.file_len().saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget)
         .unwrap_or(n_layers);
-    let n = derived.max(fixed).min(n_layers);
+    // The fixed default is tuned for a 12 GB card; with the free VRAM known, a bigger card keeps more layers resident.
+    let n = derived.min(n_layers);
     if n != fixed {
         eprintln!(
-            "ocak: only {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})",
+            "ocak: {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})",
             free >> 20
         );
     }
     n
+}
+
+/// Free VRAM at load, for expert placement and the KV budget: the amdgpu telemetry, else (other Vulkan GPUs, Windows) the selected device's
+/// `VK_EXT_memory_budget` free bytes, else its device-local heap size less a 768 MiB desktop reserve.
+/// The sysfs figure is read only for an AMD device: with an NVIDIA card selected next to an amdgpu iGPU, sysfs
+/// describes the iGPU.
+fn placement_free_vram(backend: BackendKind) -> Option<u64> {
+    #[cfg(feature = "vulkan")]
+    if matches!(backend, BackendKind::Vulkan) {
+        let devs = ocak_vk::VkContext::list_devices().ok()?;
+        let d = devs.get(ocak_vk::VkContext::selected_device_index(&devs).ok()?)?;
+        if d.vendor_id == 0x1002 {
+            if let Some(f) = vram_total_free() {
+                return Some(f);
+            }
+        }
+        let free = d.vram_free.unwrap_or_else(|| d.vram_bytes.saturating_sub(768 << 20));
+        // An integrated GPU's heap is system RAM.
+        return Some(if d.discrete { free } else { crate::gpu_mem::clamp_to_host(free) });
+    }
+    let _ = backend;
+    vram_total_free()
 }
 
 /// Free GPU-usable memory (bytes) on the AMD GPU (VRAM on discrete cards, VRAM + GTT clamped by
@@ -3858,13 +4418,17 @@ fn vram_total_free() -> Option<u64> {
     (tel.vram_total_bytes > 0).then(|| tel.effective_free_bytes())
 }
 
-/// KV layout of the HIP backend: 0 packed FP16 (the default), 1 Q8, 2 K8+V4, 3 Q4. `OCAK_KV_QUANT=q8|k8v4|q4` selects a
-/// quantized layout (the same switch as on Vulkan); `OCAK_HIP_Q8_KV` alone means Q8.
+/// KV layout of the HIP backend: 0 packed FP16 (the default), 1 Q8, 2 K8+V4, 3 Q4, 4 HK8V4, 5 HQ4.
+/// `OCAK_KV_QUANT=q8|k8v4|hk8v4|q4|hq4` selects a quantized layout (the same switch as on Vulkan);
+/// `OCAK_HIP_Q8_KV` alone means Q8.
 fn hip_kv_mode_from_env() -> u32 {
     match std::env::var("OCAK_KV_QUANT").ok().map(|v| v.to_ascii_lowercase()).as_deref() {
         Some("q8") => 1,
         Some("k8v4") => 2,
         Some("q4") => 3,
+        Some("hk8v4") => 4,
+        Some("hq4") => 5,
+        Some("hk4v2") => 6,
         _ => u32::from(std::env::var("OCAK_HIP_Q8_KV").is_ok()),
     }
 }
@@ -4036,19 +4600,122 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
     (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
 }
 
-fn vram_kv_budget(weight_bytes: u64) -> Option<u64> {
-    let tel = ocak_sysfs::amdgpu::discover_amd_gpu()?.telemetry();
-    if tel.vram_total_bytes == 0 {
-        return None;
-    }
-    let margin = if tel.is_apu() { 512 << 20 } else { 768 << 20 };
-    let free = tel.effective_free_bytes();
-    Some(free.saturating_sub(weight_bytes).saturating_sub(margin))
+/// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin (512 MiB on an AMD APU).
+fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
+    let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
+    let margin = if apu { 512 << 20 } else { 768 << 20 };
+    Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fit_prompt_tokens;
+    use super::{
+        copy_slot_to_host, evaluated_history, fit_prompt_tokens, parked_lru_index, slot_park_match, vacant_park_id, EngineError, Executor,
+        Out, ParkedSeq,
+    };
+
+    #[test]
+    fn slot_history_never_includes_an_unevaluated_tail() {
+        let tokens = [1, 2, 3, 4];
+        assert_eq!(evaluated_history(&tokens, 3, 3), Some(&tokens[..3]));
+        assert_eq!(evaluated_history(&tokens, 4, 3), Some(&tokens[..]));
+        assert_eq!(evaluated_history(&tokens, 3, 4), None);
+        assert_eq!(evaluated_history(&tokens, 0, 0), None);
+        assert_eq!(evaluated_history(&tokens, 5, 0), None);
+    }
+
+    #[test]
+    fn slot_parking_restores_working_state_on_success_refusal_and_error() {
+        struct Swaps {
+            work: usize,
+            slot: usize,
+            result: Option<bool>,
+        }
+        impl Executor for Swaps {
+            fn name(&self) -> String {
+                "test".into()
+            }
+            fn forward(&mut self, _: u32, _: usize, _: &[u32], _: Out) -> Result<(), EngineError> {
+                unreachable!()
+            }
+            fn logits(&self) -> &[f32] {
+                &[]
+            }
+            fn hidden(&self) -> &[f32] {
+                &[]
+            }
+            fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+                assert_eq!(id, 7);
+                std::mem::swap(&mut self.work, &mut self.slot);
+                Ok(())
+            }
+            fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+                self.slot_state_load(id)
+            }
+            fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+                assert_eq!((id, len, self.work), (2, 4096, 4096));
+                self.result.ok_or_else(|| EngineError::Backend("copy failed".into()))
+            }
+        }
+        for result in [Some(true), Some(false), None] {
+            let mut exec = Swaps {
+                work: 16,
+                slot: 4096,
+                result,
+            };
+            assert_eq!(copy_slot_to_host(&mut exec, 7, 2, 4096).ok(), result);
+            assert_eq!((exec.work, exec.slot), (16, 4096));
+        }
+    }
+
+    #[test]
+    fn slot_parking_recycles_indices_without_overwriting_solo() {
+        let mut entries = vec![parked(0, &[1], 1, false), parked(2, &[2], 2, true)];
+        assert_eq!(vacant_park_id(&entries), 1);
+        entries.push(parked(1, &[3], 3, true));
+        assert_eq!(vacant_park_id(&entries), 3);
+        assert_eq!(vacant_park_id(&[]), 0);
+    }
+
+    fn parked(id: usize, tokens: &[u32], used: u64, slot: bool) -> ParkedSeq {
+        ParkedSeq {
+            id,
+            len: tokens.len(),
+            tokens: tokens.to_vec(),
+            snap: None,
+            used,
+            slot,
+        }
+    }
+
+    #[test]
+    fn slot_prefix_matches_longest_exact_history_only() {
+        let parked = vec![
+            parked(1, &[1, 2, 3], 1, true),
+            parked(2, &[1, 2, 3, 4, 5], 2, true),
+            parked(3, &[1, 9], 3, true),
+            parked(4, &[1, 2, 3, 4, 5], 4, false),
+        ];
+        assert_eq!(slot_park_match(&parked, &[1, 2, 3, 4, 5, 6]), Some((5, 1)));
+        assert_eq!(slot_park_match(&parked, &[1, 2, 3, 9]), Some((3, 0)));
+        assert_eq!(slot_park_match(&parked, &[1, 2, 9]), None);
+        assert_eq!(slot_park_match(&parked, &[9, 1, 2]), None);
+        // The final input token is left to the forward pass, so an exact full-length match is not reusable.
+        assert_eq!(slot_park_match(&parked, &[1, 2, 3, 4, 5]), Some((3, 0)));
+    }
+
+    #[test]
+    fn slot_prefix_ignores_solo_parked_entries() {
+        let parked = vec![parked(7, &[10, 11, 12, 13], 1, false)];
+        assert_eq!(slot_park_match(&parked, &[10, 11, 12, 13, 14]), None);
+    }
+
+    #[test]
+    fn parked_lru_is_shared_and_oldest_first() {
+        let parked = vec![parked(1, &[1], 9, false), parked(2, &[2], 3, true), parked(3, &[3], 5, true)];
+        assert_eq!(parked_lru_index(&parked), Some(1));
+        assert_eq!(parked_lru_index(&parked[1..]), Some(0));
+    }
 
     /// Per-layer KV sizing leaves uniform models exactly as they were and shrinks Gemma 4 (skipped without the models).
     #[test]
@@ -4391,8 +5058,10 @@ mod tests {
         };
         // int8 decode activations make one-token decoding and the batched verify / prefill paths round differently,
         // and Qwen4's routing amplifies that (~0.6 nat on these prompts); with f32 activations all paths agree to
-        // ~0.06 nat, so a token fed twice stands out. The switch is read once per process (ocak-vk select.rs).
-        std::env::set_var("OCAK_QMV_INT8", "0");
+        // ~0.06 nat, so a token fed twice stands out. Override via the atomic guard rather than OCAK_QMV_INT8 so
+        // earlier GPU tests in the same process do not freeze the OnceLock, and restore on drop.
+        #[cfg(feature = "vulkan")]
+        let _qmv_f32 = ocak_vk::override_qmv_int8(false);
         let mut e = NativeEngine::load(&model, opts).unwrap();
         assert!(e.native_mtp, "the test needs the MTP head next to the model");
         let with_mtp = run(&mut e);
@@ -4788,6 +5457,90 @@ mod tests {
         multi_slot_matches_solo(&model, &prompts, 2048, 256);
     }
 
+    /// Qwen4 (`qwen4exp`) slots through the engine (`open_slot` / `step_slots`, as the server runs concurrent requests)
+    /// must produce the tokens of solo runs. Needs `OCAK_QWEN4_TEST_MODEL`.
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn qwen4_multi_slot_matches_solo_generate() {
+        let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+            return;
+        };
+        let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let prompts = [chat("Count to 2."), chat("Count to 3."), chat("Count to 4.")];
+        multi_slot_matches_solo(&model, &prompts, 4096, 512);
+    }
+
+    /// Like the server with a request arriving while another streams: the second prompt is evaluated in chunks between
+    /// the first slot's decode steps (`begin_slot_chunked` / `advance_prefill`); both must match their solo runs.
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn qwen4_chunked_slot_matches_solo_generate() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
+        use crate::sampler::SamplerParams;
+        let Ok(model) = std::env::var("OCAK_QWEN4_TEST_MODEL") else {
+            return;
+        };
+        let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let prompts = [chat("Count to 2."), chat("Count to 4."), chat("Count to 3.")];
+        let mk = |p: &str| GenRequest {
+            prompt: p.to_string().into(),
+            parse_special: true,
+            max_tokens: 24,
+            sampler: SamplerParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        };
+        let opts = EngineOptions {
+            backend: BackendKind::Vulkan,
+            max_ctx: 4096,
+            kv_pages: 512,
+        };
+        let mut eng = NativeEngine::load(&model, opts).unwrap();
+        eng.set_prompt_lookup(false);
+        let want: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|p| {
+                eng.clear_kv();
+                eng.generate(&mk(p), |_, _| true).unwrap().tokens
+            })
+            .collect();
+        eng.clear_kv();
+        // Two slots decode together while the third prompt is evaluated in chunks between their steps.
+        let mut live = vec![eng.open_slot(mk(&prompts[0])).unwrap(), eng.open_slot(mk(&prompts[1])).unwrap()];
+        let mut ids = vec![0usize, 1];
+        let mut pending = Some(eng.begin_slot_chunked(mk(&prompts[2])).unwrap());
+        let mut got: Vec<Option<Vec<u32>>> = vec![None, None, None];
+        while !live.is_empty() || pending.is_some() {
+            if !live.is_empty() {
+                let fin = eng.step_slots(&mut live, |_, _, _| true).unwrap();
+                for i in (0..fin.len()).rev() {
+                    if fin[i] {
+                        got[ids.remove(i)] = Some(eng.close_slot(live.remove(i)).tokens);
+                    }
+                }
+            }
+            if let Some(mut p) = pending.take() {
+                if eng.advance_prefill(&mut p, 4).unwrap() {
+                    live.push(eng.finish_slot(p).unwrap());
+                    ids.push(2);
+                } else {
+                    pending = Some(p);
+                }
+            }
+        }
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(got[i].as_ref(), Some(w), "slot {i} differs from its solo run");
+        }
+    }
+
     /// Gemma 4 decodes several slots as one batch through its batched layer loop: prompts past the
     /// sliding window (512 on E2B/E4B) and long enough for split-K attention must still match solo runs.
     #[test]
@@ -4828,7 +5581,7 @@ mod tests {
         };
         let mk = |p: &str| GenRequest {
             prompt: p.to_string().into(),
-            parse_special: false,
+            parse_special: p.contains("<|im_start|>"),
             max_tokens: 24,
             sampler: SamplerParams {
                 temperature: 0.0,
@@ -4971,7 +5724,7 @@ mod tests {
                 choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, free),
                 choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, None)
             );
-            for gib in [8u64, 10] {
+            for gib in [8u64, 10, 11, 16, 20, 24] {
                 eprintln!(
                     "  with {gib} GiB free -> {}",
                     choose_n_cpu_moe(&g, &cfg.arch, BackendKind::Hip, Some(gib << 30))

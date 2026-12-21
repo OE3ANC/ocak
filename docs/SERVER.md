@@ -92,19 +92,21 @@ non-streaming only) returns several choices, run as concurrent requests with see
 `image`) get a 400 on native models instead of being dropped silently, except vision models (below); bridged models
 still receive them.
 
-**Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4; native).** A decoder that has its vision `mmproj-*.gguf` in the same
+**Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer; native).** A decoder that has its vision `mmproj-*.gguf` in the same
 directory is served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
 keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
-on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up) and
+on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
+1.9B-parameter encoder takes ~1.1 s for a 286-token image and ~2.6 s for 512, ~1.5 s / ~3.6 s when the decoder has filled
+VRAM and its weights stay in host memory, versus ~25 s / ~47 s on 12 CPU threads) and
 its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
 content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
-Each image is scaled (aspect ratio kept, sides multiples of 32) to at most `--vision-max-tokens` decoder tokens
+Each image is scaled (aspect ratio kept, sides multiples of 32; 48 for Gemma 4, 28 for Muse Glimmer) to at most `--vision-max-tokens` decoder tokens
 (default 512), so latency is bounded; streaming, `n`, sampling and stop sequences work as for text. Image
 requests skip MTP drafting. Output matches `llama-mtmd-cli` for greedy decoding on the same image.
 
 The projector has to belong to the model's family (`qwen3vl_merger` for Qwen3-VL / Qwen4, `gemma4v` / `gemma4uv`
-for Gemma 4, `gemma3` for Gemma 3) and end in its embedding width, so several projectors can share a folder. One in
+for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer` / `muse-glimmer-1.5` for Muse Glimmer) and end in its embedding width, so several projectors can share a folder. One in
 the model's own folder wins; otherwise a matching projector anywhere in the models folders is used (e.g. a shared
 `gemma-mmproj/`), the one with the closest file name first. `mtp-<model>.gguf` heads are companion files too: they
 are not listed as models.
@@ -198,9 +200,10 @@ starts after the reasoning block.
 
 **Concurrency.** Up to 8 requests for the same dense model (`llama` / `qwen2` / `qwen3` / `gemma3` architectures) are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
-models (LFM, Qwen3.5 / 3.8), each sequence needing extra VRAM for its
-recurrent state (~150 MiB on a 27B model); a lone request keeps speculative decoding and prefix
-reuse, and requests that queue up behind a running one are then decoded together. Xing and Inkling
+models (LFM, Qwen3.5 / 3.8, Qwen4), each sequence needing extra VRAM for its
+recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens); a lone request keeps speculative decoding and prefix
+reuse, and requests that queue up behind a running one are then decoded together (image requests on these models
+always run alone, after the running batch). Xing and Inkling
 run one request at a time; further requests queue.
 
 **Errors.** OpenAI routes return `{"error": {"message", "type", "code"}}`, the Anthropic route
@@ -241,7 +244,14 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   only names, sizes and ids, and fetches the files again when the chat is opened or sent. Deleting a chat deletes
   its attachments; the store keeps at most 4 GiB (least recently used go first, and a missing one shows as "no longer
   on the server").
-- `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal.
+- `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal as a full-screen dashboard (bars for VRAM, GTT,
+  GPU load and RAM, a GPU-load history, the tokens per second of the last request, the loaded model's backend, KV format
+  and allocated context, and every model with whether it is on the GPU, asleep in RAM or only on disk). `NO_COLOR`
+  turns colours off; piped output prints plain frames. For an MoE model whose experts partly live in host memory it shows the VRAM expert cache: hit
+  rate since load, MiB copied in from host memory (over PCIe on a discrete GPU), and MiB per generated token of the
+  last request seen while watching. `/v1/ocak/status` has the same counters under `active.expert_cache` (`hits`,
+  `misses`, `fill_bytes`; refreshed between requests). Qwen4 IQ4_XS on a 12 GB RX 6700 XT, short chat, warm cache:
+  93% hits, ~25-35 MiB per token.
 
 ## Power management
 

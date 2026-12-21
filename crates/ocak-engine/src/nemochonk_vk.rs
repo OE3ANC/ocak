@@ -18,11 +18,11 @@ use crate::nemochonk_exec::{relu2_clamp_scalar, NemoChonkCfg};
 
 const PAGE_TOKENS: usize = 16;
 
-struct WeightBuf {
-    buf: Buffer,
-    ty: WType,
-    k: u32,
-    m: u32,
+pub(crate) struct WeightBuf {
+    pub(crate) buf: Buffer,
+    pub(crate) ty: WType,
+    pub(crate) k: u32,
+    pub(crate) m: u32,
 }
 
 fn req_t<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, EngineError> {
@@ -51,7 +51,7 @@ fn req_arr9(g: &GgufFile, name: &str) -> Result<[f32; 9], EngineError> {
     Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]])
 }
 
-fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
+pub(crate) fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
     let bytes: &[u8] = bytemuck::cast_slice(v);
     let buf = ctx
         .create_device_buffer(bytes.len().max(4) as u64)
@@ -60,7 +60,7 @@ fn upload_f32(ctx: &Arc<VkContext>, v: &[f32]) -> Result<Buffer, EngineError> {
     Ok(buf)
 }
 
-fn upload_weight(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<WeightBuf, EngineError> {
+pub(crate) fn upload_weight(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<WeightBuf, EngineError> {
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
     let buf = if gtt {
@@ -83,7 +83,12 @@ fn upload_weight(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool)
     })
 }
 
-fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool) -> Result<(WeightBuf, u64, bool), EngineError> {
+pub(crate) fn upload_experts(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    ti: &TensorInfo,
+    gtt: bool,
+) -> Result<(WeightBuf, u64, bool), EngineError> {
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
     let n_exp = ti.ne[2].max(1);
@@ -384,33 +389,29 @@ impl NemoChonkVkExec {
             })
             .collect();
 
-        // Read real available VRAM & GTT from sysfs on Linux (so desktop usage and AMDGPU's 16 GiB GTT cap
-        // are respected automatically); fall back to Vulkan device heap size on other platforms.
-        let read_sysfs_u64 = |name: &str| -> Option<u64> {
-            for card in 0..8 {
-                let p = format!("/sys/class/drm/card{card}/device/{name}");
-                if let Ok(s) = std::fs::read_to_string(&p) {
-                    if let Ok(v) = s.trim().parse::<u64>() {
-                        return Some(v);
-                    }
-                }
-            }
-            None
+        // amdgpu's figures on an AMD GPU, else the driver's memory budget (the heap size when it has none).
+        let tel = crate::gpu_mem::amd_telemetry(&ctx);
+        let free_vram = match &tel {
+            Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
+            None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_vram = match (read_sysfs_u64("mem_info_vram_total"), read_sysfs_u64("mem_info_vram_used")) {
-            (Some(tot), Some(used)) => tot.saturating_sub(used),
-            _ => ctx.vram_bytes(),
+        let free_gtt = match &tel {
+            Some(t) if t.gtt_total_bytes > 0 => t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes),
+            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
+            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
         };
-        let free_gtt = match (read_sysfs_u64("mem_info_gtt_total"), read_sysfs_u64("mem_info_gtt_used")) {
-            (Some(tot), Some(used)) => tot.saturating_sub(used),
-            _ => 16u64 << 30,
-        };
+        // KV caches, recurrent states, scratch buffers and output.weight are already allocated above, so 512 MiB
+        // (matching Qwen4) leaves comfortable driver headroom while fitting an extra MoE layer in VRAM on 12 GB cards.
         let reserve: u64 = std::env::var("OCAK_VRAM_RESERVE_MB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(1024)
+            .unwrap_or(512)
             << 20;
-        let gtt_reserve: u64 = 1536u64 << 20; // keep 1.5 GiB GTT headroom for command submission & staging
+        let gtt_reserve: u64 = std::env::var("OCAK_GTT_RESERVE_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(768)
+            << 20; // keep GTT headroom for command submission & staging
         let mut trunk_non_exp: u64 = 0;
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -498,7 +499,10 @@ impl NemoChonkVkExec {
         } else {
             0
         };
-        let cache_slots = if cache_slots >= cfg.n_used { cache_slots } else { 0 };
+        // Only enable the LRU cache when enough slots fit to get real hits (>= 1/8 of experts, e.g. 64 of 512).
+        // A tiny cache (e.g. 16/512 slots) thrashes every token and wastes GPU time in moe_cache_fill.
+        let min_useful_slots = (cfg.n_expert / 8).max(cfg.n_used);
+        let cache_slots = if cache_slots >= min_useful_slots { cache_slots } else { 0 };
         eprintln!(
             "ocak: nemochonk vk: {} layers ({} GDP, {} MQA, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU-mmap{}), max_ctx={}, pb={}",
             cfg.n_layer,
@@ -664,6 +668,33 @@ impl NemoChonkVkExec {
             b,
         };
         exec.reset_recurrent()?;
+        // Warm the remaining CPU-mmap MoE layers into the OS page cache in the background after VRAM/GTT
+        // allocations settle, so short-prompt decode avoids cold random NVMe page faults.
+        #[cfg(unix)]
+        if cpu_moe > 0 && std::env::var("OCAK_NEMOCHONK_WARM_CPU").map_or(true, |v| v != "0") {
+            let mut cpu_tis: Vec<TensorInfo> = Vec::with_capacity(cpu_moe * 2);
+            for l in &exec.layers {
+                if let VkFfn::Moe {
+                    storage: MoeStorage::Cpu { up_ti, down_ti },
+                    ..
+                } = &l.ffn
+                {
+                    cpu_tis.push(up_ti.clone());
+                    cpu_tis.push(down_ti.clone());
+                }
+            }
+            let g_warm = Arc::clone(&exec.g);
+            std::thread::spawn(move || {
+                for ti in &cpu_tis {
+                    let raw = g_warm.tensor_data(ti);
+                    if !raw.is_empty() {
+                        unsafe {
+                            libc::madvise(raw.as_ptr() as *mut libc::c_void, raw.len(), libc::MADV_WILLNEED);
+                        }
+                    }
+                }
+            });
+        }
         Ok(exec)
     }
 
@@ -862,9 +893,7 @@ impl NemoChonkVkExec {
                         rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, hd, hd, bt);
                     }
                     rec.barrier();
-                    if bt == 1 {
-                        rec.attention_swa(&self.b.q, 0, kv, 0, &self.b.pt, 0, &self.b.attn_out, 0, nh, 1, hd, pos0 as u32, 0);
-                    } else {
+                    if bt >= 16 {
                         rec.attention_prefill(
                             &self.b.q,
                             0,
@@ -881,6 +910,25 @@ impl NemoChonkVkExec {
                             0,
                             bt,
                         );
+                    } else {
+                        let qd = (nh * hd) as u64;
+                        for t in 0..bt as u64 {
+                            rec.attention_swa(
+                                &self.b.q,
+                                t * qd,
+                                kv,
+                                0,
+                                &self.b.pt,
+                                0,
+                                &self.b.attn_out,
+                                t * qd,
+                                nh,
+                                1,
+                                hd,
+                                pos0 as u32 + t as u32,
+                                0,
+                            );
+                        }
                     }
                     rec.barrier();
                     Self::record_proj(&mut rec, wo, &self.b.attn_out, &self.b.upd, 0, bt);
@@ -970,46 +1018,105 @@ impl NemoChonkVkExec {
                             if use_grouped {
                                 rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
                                 rec.barrier();
-                                let list = Some(&self.b.moe_list);
-                                rec.qmm_grouped(
-                                    up_exps.ty,
-                                    &up_exps.buf,
-                                    0,
-                                    *u_slice,
-                                    &self.b.lat_in,
-                                    0,
-                                    ld,
-                                    n_used,
-                                    bt,
-                                    &self.b.e_up,
-                                    0,
-                                    up_exps.k,
-                                    up_exps.m,
-                                    n_exp,
-                                    list,
-                                    bt,
-                                );
-                                rec.barrier();
-                                rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
-                                rec.barrier();
-                                rec.qmm_grouped(
-                                    down_exps.ty,
-                                    &down_exps.buf,
-                                    0,
-                                    *d_slice,
-                                    &self.b.e_up,
-                                    0,
-                                    *n_ff_exp,
-                                    1,
-                                    bt * n_used,
-                                    &self.b.e_tmp,
-                                    0,
-                                    down_exps.k,
-                                    down_exps.m,
-                                    n_exp,
-                                    list,
-                                    bt,
-                                );
+                                let stage_gtt = *in_gtt
+                                    && bt >= STREAM_MIN_BT
+                                    && self.stream.is_some()
+                                    && std::env::var("OCAK_NEMOCHONK_GTT_STAGE").map_or(true, |v| v != "0");
+                                if stage_gtt {
+                                    let stream = self.stream.as_ref().expect("checked above");
+                                    for (pass, (wb, slice)) in [(up_exps, *u_slice), (down_exps, *d_slice)].into_iter().enumerate() {
+                                        let per = ((stream.size() / slice) as u32).clamp(1, n_exp);
+                                        let (x, x_stride, x_div, x_rows, y) = if pass == 0 {
+                                            (&self.b.lat_in, ld, n_used, bt, &self.b.e_up)
+                                        } else {
+                                            rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
+                                            rec.barrier();
+                                            (&self.b.e_up, *n_ff_exp, 1, bt * n_used, &self.b.e_tmp)
+                                        };
+                                        let mut e0 = 0u32;
+                                        while e0 < n_exp {
+                                            let e1 = (e0 + per).min(n_exp);
+                                            let n = e1 - e0;
+                                            rec.copy_buf_region(&wb.buf, e0 as u64 * slice, stream, 0, n as u64 * slice);
+                                            let list = if n == n_exp {
+                                                &self.b.moe_list
+                                            } else {
+                                                let lc = &self.moe_list_chunk;
+                                                rec.copy_buf_region(&self.b.moe_list, e0 as u64 * 4, lc, 0, n as u64 * 4);
+                                                rec.copy_buf_region(
+                                                    &self.b.moe_list,
+                                                    (n_exp + e0 * bt) as u64 * 4,
+                                                    lc,
+                                                    n as u64 * 4,
+                                                    (n * bt) as u64 * 4,
+                                                );
+                                                lc
+                                            };
+                                            rec.barrier();
+                                            rec.qmm_grouped(
+                                                wb.ty,
+                                                stream,
+                                                0,
+                                                slice,
+                                                x,
+                                                0,
+                                                x_stride,
+                                                x_div,
+                                                x_rows,
+                                                y,
+                                                0,
+                                                wb.k,
+                                                wb.m,
+                                                n,
+                                                Some(list),
+                                                bt,
+                                            );
+                                            rec.barrier();
+                                            e0 = e1;
+                                        }
+                                    }
+                                } else {
+                                    let list = Some(&self.b.moe_list);
+                                    rec.qmm_grouped(
+                                        up_exps.ty,
+                                        &up_exps.buf,
+                                        0,
+                                        *u_slice,
+                                        &self.b.lat_in,
+                                        0,
+                                        ld,
+                                        n_used,
+                                        bt,
+                                        &self.b.e_up,
+                                        0,
+                                        up_exps.k,
+                                        up_exps.m,
+                                        n_exp,
+                                        list,
+                                        bt,
+                                    );
+                                    rec.barrier();
+                                    rec.relu2_clamp(&self.b.e_up, 0, &self.b.e_up, 0, bt * n_used * *n_ff_exp, self.cfg.relu_clamp);
+                                    rec.barrier();
+                                    rec.qmm_grouped(
+                                        down_exps.ty,
+                                        &down_exps.buf,
+                                        0,
+                                        *d_slice,
+                                        &self.b.e_up,
+                                        0,
+                                        *n_ff_exp,
+                                        1,
+                                        bt * n_used,
+                                        &self.b.e_tmp,
+                                        0,
+                                        down_exps.k,
+                                        down_exps.m,
+                                        n_exp,
+                                        list,
+                                        bt,
+                                    );
+                                }
                             } else {
                                 // One resolve maps every routed entry of the chunk to a distinct slot: they must all fit (at most 32 per call).
                                 let cached = cache.as_ref().filter(|c| *in_gtt && bt * n_used <= c.slots.min(32));
@@ -1300,7 +1407,7 @@ const CPU_DOWN_ROWS: usize = 128;
 /// Routed latent experts on the CPU: `lat_out[t] = sum_k w[t,k] * down_e(relu2(up_e(lat_in[t])))` with the weights read
 /// from the mmap'd GGUF. Work is split into (expert, row-chunk) tasks; summation order matches a per-expert loop.
 #[allow(clippy::too_many_arguments)]
-fn cpu_latent_experts(
+pub(crate) fn cpu_latent_experts(
     g: &GgufFile,
     up_ti: &TensorInfo,
     down_ti: &TensorInfo,
@@ -1330,6 +1437,85 @@ fn cpu_latent_experts(
         }
     }
     let active: Vec<(usize, Vec<(usize, f32)>)> = groups.into_iter().enumerate().filter(|(_, p)| !p.is_empty()).collect();
+    // Fast zero-alloc decode path (`n_tok == 1`): quantize `lat_in` once for all active experts,
+    // write directly into flat output buffers via `par_chunks_mut`, and use hoisted `rows_dot_q8k`.
+    if n_tok == 1 && ffe.is_multiple_of(256) && ld.is_multiple_of(CPU_DOWN_ROWS) {
+        let up_q8k = ocak_cpu::q8::enabled() && ocak_cpu::q8::q8k_supported(up_ti.ty) && ld.is_multiple_of(256);
+        let dn_q8k = ocak_cpu::q8::enabled() && ocak_cpu::q8::q8k_supported(down_ti.ty) && ffe.is_multiple_of(256);
+        let n_act = active.len();
+        let mut eu = vec![0.0f32; n_act * ffe];
+        let up_chunk = 256usize.min(ffe);
+        if up_q8k {
+            let mut a = ocak_cpu::q8::Q8KAct::default();
+            a.quantize(&lat_in[..ld]);
+            eu.par_chunks_mut(up_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ffe.div_ceil(up_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * up_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &ud[e * u_sl + r0 * u_rb..e * u_sl + (r0 + rows) * u_rb];
+                ocak_cpu::q8::rows_dot_q8k(up_ti.ty, wr, u_rb, &a, dst);
+                for v in dst.iter_mut() {
+                    *v = relu2_clamp_scalar(*v, relu_clamp);
+                }
+            });
+        } else {
+            eu.par_chunks_mut(up_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ffe.div_ceil(up_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * up_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &ud[e * u_sl + r0 * u_rb..e * u_sl + (r0 + rows) * u_rb];
+                gemm_serial(up_ti.ty, wr, &lat_in[..ld], dst, ld, rows, 1);
+                for v in dst.iter_mut() {
+                    *v = relu2_clamp_scalar(*v, relu_clamp);
+                }
+            });
+        }
+        let mut ed = vec![0.0f32; n_act * ld];
+        let dn_chunk = CPU_DOWN_ROWS.min(ld);
+        if dn_q8k {
+            let acts: Vec<ocak_cpu::q8::Q8KAct> = eu
+                .par_chunks_exact(ffe)
+                .map(|row| {
+                    let mut a = ocak_cpu::q8::Q8KAct::default();
+                    a.quantize(row);
+                    a
+                })
+                .collect();
+            ed.par_chunks_mut(dn_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ld.div_ceil(dn_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * dn_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &dd[e * d_sl + r0 * d_rb..e * d_sl + (r0 + rows) * d_rb];
+                ocak_cpu::q8::rows_dot_q8k(down_ti.ty, wr, d_rb, &acts[ai], dst);
+            });
+        } else {
+            ed.par_chunks_mut(dn_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ld.div_ceil(dn_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * dn_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &dd[e * d_sl + r0 * d_rb..e * d_sl + (r0 + rows) * d_rb];
+                gemm_serial(down_ti.ty, wr, &eu[ai * ffe..(ai + 1) * ffe], dst, ffe, rows, 1);
+            });
+        }
+        let mut lat_out = vec![0.0f32; ld];
+        for (ai, (_, pairs)) in active.iter().enumerate() {
+            let w: f32 = pairs.iter().map(|&(_, w)| w).sum();
+            let e_out = &ed[ai * ld..(ai + 1) * ld];
+            for d in 0..ld {
+                lat_out[d] += w * e_out[d];
+            }
+        }
+        return lat_out;
+    }
+
     let xs: Vec<Vec<f32>> = active
         .iter()
         .map(|(_, pairs)| {
@@ -1374,9 +1560,7 @@ fn cpu_latent_experts(
                     let wr = &w[e * sl + r0 * rb..e * sl + (r0 + rows) * rb];
                     if q8k {
                         for (t, a) in acts[ai].iter().enumerate() {
-                            for r in 0..rows {
-                                y[t * rows + r] = ocak_cpu::q8::row_dot_q8k(ty, &wr[r * rb..(r + 1) * rb], a);
-                            }
+                            ocak_cpu::q8::rows_dot_q8k(ty, wr, rb, a, &mut y[t * rows..(t + 1) * rows]);
                         }
                     } else {
                         gemm_serial(ty, wr, &xin[ai], &mut y, k, rows, n_e);
@@ -1416,6 +1600,22 @@ fn cpu_latent_experts(
 }
 
 impl Executor for NemoChonkVkExec {
+    fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
+        let mut t = crate::expert_cache::CacheTotals::default();
+        let mut any = false;
+        for l in &self.layers {
+            if let VkFfn::Moe {
+                storage: MoeStorage::Gpu { cache: Some(c), .. },
+                ..
+            } = &l.ffn
+            {
+                c.add_to(&mut t, &self.ctx, self.cfg.n_expert);
+                any = true;
+            }
+        }
+        any.then_some(t)
+    }
+
     fn name(&self) -> String {
         format!("vulkan (nemochonk, {})", self.ctx.device_name())
     }
@@ -1456,6 +1656,14 @@ impl Executor for NemoChonkVkExec {
 
     fn prefill_chunk_tokens(&self) -> usize {
         self.pb
+    }
+
+    fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        crate::nemotron_h_vk::export_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.gdp_states)).map(Some)
+    }
+
+    fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+        crate::nemotron_h_vk::import_state_bufs(&self.ctx, self.conv_states.iter().chain(&self.gdp_states), data)
     }
 
     fn logits(&self) -> &[f32] {

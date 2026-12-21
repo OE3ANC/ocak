@@ -6,9 +6,13 @@ pub mod audio_gemma;
 pub mod audio_gemma_vk;
 pub mod config;
 pub mod cpu_exec;
+#[cfg(feature = "vulkan")]
+pub mod dflash;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;
+#[cfg(feature = "vulkan")]
+pub mod gpu_mem;
 #[cfg(feature = "hip")]
 pub mod hip_exec;
 #[cfg(feature = "vulkan")]
@@ -20,6 +24,9 @@ pub mod mtp;
 pub mod nemochonk_exec;
 #[cfg(feature = "vulkan")]
 pub mod nemochonk_vk;
+pub mod nemotron_h_exec;
+#[cfg(feature = "vulkan")]
+pub mod nemotron_h_vk;
 pub mod qwen4_exec;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
@@ -30,6 +37,9 @@ pub mod vision;
 pub mod vision_gemma;
 #[cfg(feature = "vulkan")]
 pub mod vision_gemma_vk;
+pub mod vision_muse;
+#[cfg(feature = "vulkan")]
+pub mod vision_muse_vk;
 #[cfg(feature = "vulkan")]
 pub mod vision_vk;
 #[cfg(feature = "vulkan")]
@@ -117,6 +127,7 @@ pub fn resolve_gpu_index(devices: &[GpuDeviceInfo], selector: Option<&str>) -> R
                 vendor_id: d.vendor_id,
                 subgroup_size: d.subgroup_size,
                 vram_bytes: d.vram_bytes,
+                vram_free: None,
                 discrete: d.discrete,
             })
             .collect();
@@ -152,9 +163,18 @@ pub(crate) fn qwen4_vk_batch_for(vram_bytes: u64) -> usize {
 }
 
 /// Prefill chunk (tokens) of the Qwen4 Vulkan executor, shared with the engine's VRAM planning.
+/// Sized, like the executor's own choice, from the selected Vulkan device's device-local heap.
 pub(crate) fn qwen4_vk_batch() -> usize {
-    let vram = ocak_sysfs::amdgpu::discover_amd_gpu()
-        .map(|d| d.telemetry().vram_total_bytes)
-        .unwrap_or(0);
-    qwen4_vk_batch_for(vram)
+    #[cfg(feature = "vulkan")]
+    let vram = ocak_vk::VkContext::list_devices().ok().and_then(|devs| {
+        devs.get(ocak_vk::VkContext::selected_device_index(&devs).ok()?)
+            .map(|d| d.vram_bytes)
+    });
+    #[cfg(not(feature = "vulkan"))]
+    let vram: Option<u64> = None;
+    qwen4_vk_batch_for(vram.unwrap_or_else(|| {
+        ocak_sysfs::amdgpu::discover_amd_gpu()
+            .map(|d| d.telemetry().vram_total_bytes)
+            .unwrap_or(0)
+    }))
 }
