@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# 12 GiB VRAM, 32 GiB host. Use idle binaries and a new private result path.
+set -euo pipefail
+umask 077
+export OCAK_QWEN4_PB=512 OCAK_QWEN4_GROW=0
+export OCAK_QWEN4_VRAM_EXPERTS_MB=7540 OCAK_QWEN4_GTT_EXPERTS_MB=14900
+export OCAK_QWEN4_LOAD_WORKERS=2 OCAK_QWEN4_LOAD_KEEP_MB=2304
+export OCAK_QWEN4_LAZY_EXPERTS=1 OCAK_QWEN4_PROJECT_TAIL=1
+export OCAK_QWEN4_BACKGROUND_MB=96 OCAK_QWEN4_TARGET_MS=100
+export OCAK_QWEN4_PREDICT_STEPS=4 OCAK_QWEN4_AFTER_128_MB=0
+export OCAK_LOOKUP_DRAFTS=2
+exec python3 "$(dirname "$0")/project_regression.py" "$@"
