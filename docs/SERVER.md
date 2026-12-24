@@ -36,6 +36,8 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `GET` | `/ui` | Web dashboard |
 | `GET` | `/v1/ocak/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
 | `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
+| `GET` | `/v1/ocak/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `ocak chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
+| `GET` | `/v1/ocak/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`) |
 | `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
 | `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.ocak-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
 | `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the web UI to keep chat attachments |
@@ -47,9 +49,14 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
 
 - **OpenAI SDKs, Open WebUI, Continue, aider, …**: base URL `http://127.0.0.1:8090/v1`, any API
   key (or the one set with `--api-key`).
-- **Claude Code**:
+- **Claude Code, OpenCode, Pi**: `ocak connect claude|opencode|pi` (v0.15.0 and newer) writes their settings from the
+  running server's models (`--model`, `--addr`, `--api-key`, `--context`, `--global`, `--dry-run`,
+  `--remove`; see `ocak connect --help`). For Claude Code it sets `ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_AUTH_TOKEN`, the model and its aliases, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (without
+  it Claude Code assumes a 1M context for unknown models). By hand:
   ```bash
-  ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local claude
+  ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN=local \
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 claude --model Qwen3.5-4B-Q4_K_M
   ```
   Claude Code sends long system prompts and many tool definitions, so start `ocakd` with a
   context large enough for them (`--max-ctx 32768` or more if VRAM allows). If a prompt does
@@ -255,7 +262,7 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
 
 ## Power management
 
-After `--sleep-idle-seconds` (default 120) without requests the model is unloaded and the Vulkan
+After `--sleep-idle-seconds` (default 120; 30 on an AMD APU running on battery, unless you set it) without requests the model is unloaded and the Vulkan
 device destroyed, which lets the RX 6700 XT return to ~29 W idle instead of staying clocked up
 (about 54 W). The next request reloads the model, mostly from the page cache (a few hundred
 milliseconds for small models). A model that is still generating is never unloaded.

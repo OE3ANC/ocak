@@ -1,4 +1,5 @@
 //! Dense matvec / matmul dispatch (float, int8 and tiled kernels, split-K).
+use super::check_matmul;
 use crate::*;
 
 impl<'a> Recorder<'a> {
@@ -43,6 +44,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn qmv(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
+        check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, 1);
         if self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
@@ -71,6 +73,7 @@ impl<'a> Recorder<'a> {
 
     /// The hand-written per-format single-token matvec shaders (reference implementation).
     pub fn qmv_classic(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
+        check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, 1);
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k)];
         let gx = match ty {
             WType::IQ2XS => m.div_ceil(16),
@@ -181,12 +184,13 @@ impl<'a> Recorder<'a> {
     ) -> Option<u64> {
         if !swiglu_fuse_enabled()
             || !self.mmq
+            || !self.mmq_prefill
             || !gate_off.is_multiple_of(4)
             || !up_off.is_multiple_of(4)
             || !act_off.is_multiple_of(4)
             || !k.is_multiple_of(32)
             || qmmq_index(down_ty).is_none()
-            || (require_min_batch && rows < qmmt_min_batch())
+            || (require_min_batch && rows < self.ctx.qmmt_min)
             || (prefill_q256() && k.is_multiple_of(256))
         {
             return None;
@@ -408,7 +412,7 @@ impl<'a> Recorder<'a> {
         let kblocks = k / 32;
         // Small m (e.g. 48-row gate projections, 1024-row KV projections) gives too few
         // workgroups: split the K blocks across workgroup z and sum the partials.
-        let target = crate::select::qmm_splitk_target(kblocks);
+        let target = crate::select::qmm_splitk_target(kblocks, self.ctx.is_amd_apu());
         let splits = if gx * gy < target {
             (target / (gx * gy)).min(kblocks / 32).min(32)
         } else {
@@ -484,10 +488,11 @@ impl<'a> Recorder<'a> {
             self.qmv(ty, w, w_off, x, x_off, y, y_off, k, m);
             return;
         }
+        check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, batch);
         let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), batch];
         let gx = m.div_ceil(4);
         // Wide float matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row in chunks of 4.
-        if batch < qmmt_min_batch() && self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
+        if batch < self.ctx.qmmt_min && self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
             return;
         }
         if batch <= 8 && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
@@ -495,7 +500,7 @@ impl<'a> Recorder<'a> {
         }
         // 9..31 tokens (short prompts, below the tiled-matmul threshold): int8 matvec in groups of
         // 8 tokens (one weight read per group) instead of the old 8-token float kernels.
-        if batch > 8 && batch < qmmt_min_batch() && x_off.is_multiple_of(4) && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 8) {
+        if batch > 8 && batch < self.ctx.qmmt_min && x_off.is_multiple_of(4) && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 8) {
             let mut t = 8u32;
             while t < batch {
                 let nb = (batch - t).min(8);
@@ -506,7 +511,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         let qmvm_aligned = !matches!(ty, WType::BF16 | WType::F16 | WType::F32) || w_off.is_multiple_of(16);
-        if batch > 8 && batch < qmmt_min_batch() && k.is_multiple_of(32) && qmvm_aligned {
+        if batch > 8 && batch < self.ctx.qmmt_min && k.is_multiple_of(32) && qmvm_aligned {
             // 9..31 tokens the int8 path declined (Q8_0, small or float matrices): float
             // small-batch matvec in groups of 8 tokens (one weight read per group).
             let mut t = 0u32;
@@ -533,8 +538,8 @@ impl<'a> Recorder<'a> {
             self.dispatch_raw(p, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, 1, 1);
             return;
         }
-        if batch >= qmmt_min_batch() && k.is_multiple_of(32) {
-            if self.qmm_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
+        if batch >= self.ctx.qmmt_min && k.is_multiple_of(32) {
+            if self.mmq_prefill && self.qmm_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
                 return;
             }
             let p = &self.ctx.pipelines.qmmt[qmmt_index(ty)];

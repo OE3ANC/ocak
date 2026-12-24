@@ -1,4 +1,5 @@
 //! Element-wise ops, norms, RoPE, convolutions, recurrent (DeltaNet) steps, copies and argmax.
+use super::check_floats;
 use crate::*;
 use ash::vk;
 
@@ -11,6 +12,12 @@ fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
     } else {
         (65535, groups.div_ceil(65535))
     }
+}
+
+/// Panics when `token` has no row in the embedding table (the engine refuses such prompts before this).
+fn check_token(ty: WType, table: &Buffer, token: u32, k: u32) {
+    let rows = table.size / ty.row_bytes(k).max(1) as u64;
+    assert!((token as u64) < rows, "token {token} is outside the {rows}-row embedding table");
 }
 
 impl<'a> Recorder<'a> {
@@ -63,6 +70,7 @@ impl<'a> Recorder<'a> {
         eps: f32,
         batch: u32,
     ) {
+        check_floats("a norm", w, w_off, n as u64);
         let pc = [
             off_u32(x_off),
             off_u32(w_off),
@@ -145,11 +153,13 @@ impl<'a> Recorder<'a> {
         groups: u32,
         quantize: bool,
     ) {
+        check_floats("a norm", w, w_off, n as u64 * groups as u64);
         if quantize {
             let total = batch as u64 * out_stride as u64;
             let bytes = (total + total / 2).next_multiple_of(256);
             if crate::select::prefill_q256()
                 || !self.mmq
+                || !self.mmq_prefill
                 || batch < 32
                 || !x_off.is_multiple_of(4)
                 || !w_off.is_multiple_of(4)
@@ -247,10 +257,12 @@ impl<'a> Recorder<'a> {
         eps: f32,
         batch: u32,
     ) {
+        check_floats("a norm", w, w_off, n as u64);
         let total = batch as u64 * n as u64;
         let bytes = (total + total / 2).next_multiple_of(256);
         if !crate::select::prefill_q256()
             && self.mmq
+            && self.mmq_prefill
             && batch >= 32
             && x_off.is_multiple_of(4)
             && r_off.is_multiple_of(4)
@@ -370,6 +382,32 @@ impl<'a> Recorder<'a> {
 
     /// Transfer-queue copy of `bytes` from src[src_off..] to dst[dst_off..] (byte offsets), with
     /// compute <-> transfer barriers around it.
+    /// Copies `bytes` of `src` to the start of `dst`, which the CPU reads, then writes `seq` to the word at `flag_off`:
+    /// once the CPU sees it (`SharedBuffer::word`), the copy is there, while the GPU goes on with what follows.
+    pub fn copy_and_signal(&mut self, src: &Buffer, dst: &Buffer, bytes: u64, flag_off: u64, seq: u32) {
+        self.copy_buf_region(src, 0, dst, 0, bytes);
+        unsafe {
+            let dev = &self.ctx.device;
+            let bar = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_WRITE)];
+            for flag in [false, true] {
+                if flag {
+                    dev.cmd_fill_buffer(self.exec.cmd_buf, dst.buf, flag_off, 4, seq);
+                }
+                dev.cmd_pipeline_barrier(
+                    self.exec.cmd_buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &bar,
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
+
     pub fn copy_buf_region(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, bytes: u64) {
         if bytes == 0 {
             return; // a zero-size vkCmdCopyBuffer region is invalid (VUID-VkBufferCopy-size-01988)
@@ -499,11 +537,16 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Gated GELU (tanh form): `out = gelu(gate) * up`.
-    pub fn geglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32) {
+    /// Gated GELU: `out = gelu(gate) * up`, in the tanh form or (`erf`) the exact one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn geglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32, erf: bool) {
         let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n];
         self.dispatch_raw(
-            &self.ctx.pipelines.geglu,
+            if erf {
+                &self.ctx.pipelines.geglu_erf
+            } else {
+                &self.ctx.pipelines.geglu
+            },
             &[gate.buf, up.buf, out.buf],
             bytemuck::cast_slice(&pc),
             n.div_ceil(256),
@@ -757,6 +800,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn embed(&mut self, ty: WType, table: &Buffer, token: u32, out: &Buffer, out_off: u64, k: u32) {
+        check_token(ty, table, token, k);
         let pc = [ty.ggml().id(), token, off_u32(out_off), k, ty.row_bytes(k), 0];
         self.dispatch_raw(
             &self.ctx.pipelines.embed,
@@ -777,6 +821,9 @@ impl<'a> Recorder<'a> {
         if tokens.len() == 1 {
             self.embed(ty, table, tokens[0], out, out_off, k);
             return;
+        }
+        for &t in tokens {
+            check_token(ty, table, t, k);
         }
         let bytes = (tokens.len() as u64 * 4).next_multiple_of(256);
         if bytes > self.ctx.attn_scratch_bytes {
@@ -884,6 +931,7 @@ impl<'a> Recorder<'a> {
         self.rms_norm_heads_batch(x, x_off, w, n_heads, head_dim, eps, 1);
     }
     pub fn rms_norm_heads_batch(&mut self, x: &Buffer, x_off: u64, w: &Buffer, n_heads: u32, head_dim: u32, eps: f32, batch: u32) {
+        check_floats("a head norm", w, 0, head_dim as u64);
         let pc = [off_u32(x_off), n_heads, head_dim, eps.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.rms_norm_heads,
@@ -915,12 +963,56 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `shortconv_step_batch` that also writes the state after each token but the last to `snap`, one state after another.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shortconv_step_batch_snap(
+        &mut self,
+        bcx: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        n_embd: u32,
+        l_cache: u32,
+        batch: u32,
+        snap: &Buffer,
+    ) {
+        assert!(
+            (2..=9).contains(&l_cache),
+            "conv kernels keep at most 8 history taps (l_cache = {l_cache})"
+        );
+        let pc = [n_embd, l_cache, batch];
+        self.dispatch_raw(
+            &self.ctx.pipelines.shortconv_step_snap,
+            &[bcx.buf, cw.buf, state.buf, out.buf, snap.buf],
+            bytemuck::cast_slice(&pc),
+            n_embd.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
     pub fn ssm_conv_silu(&mut self, x: &Buffer, cw: &Buffer, state: &Buffer, out: &Buffer, channels: u32, k_conv: u32) {
         self.ssm_conv_silu_batch(x, cw, state, out, channels, k_conv, 1);
     }
 
     pub fn ssm_conv_silu_batch(&mut self, x: &Buffer, cw: &Buffer, state: &Buffer, out: &Buffer, channels: u32, k_conv: u32, batch: u32) {
         self.ssm_conv_silu_batch_snap(x, cw, state, out, channels, k_conv, batch, None);
+    }
+
+    /// `ssm_conv_silu_batch` on rows `row0 .. row0 + rows` of `x` and `out` (rows of several sequences in one step).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv_silu_rows(
+        &mut self,
+        x: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        channels: u32,
+        k_conv: u32,
+        row0: u32,
+        rows: u32,
+    ) {
+        self.ssm_conv_silu_inner(x, cw, state, out, channels, k_conv, row0, rows, None);
     }
 
     /// `snap = Some((buf, n))`: also write the conv history after each token t < n to slot t of
@@ -937,12 +1029,28 @@ impl<'a> Recorder<'a> {
         batch: u32,
         snap: Option<(&Buffer, u32)>,
     ) {
+        self.ssm_conv_silu_inner(x, cw, state, out, channels, k_conv, 0, batch, snap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ssm_conv_silu_inner(
+        &mut self,
+        x: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        channels: u32,
+        k_conv: u32,
+        row0: u32,
+        batch: u32,
+        snap: Option<(&Buffer, u32)>,
+    ) {
         assert!(
             (2..=9).contains(&k_conv),
             "conv kernels keep at most 8 history taps (k_conv = {k_conv})"
         );
         let (sb, sn) = snap.map_or((out.buf, 0), |(b, n)| (b.buf, n));
-        let pc = [channels, k_conv, batch, sn];
+        let pc = [channels, k_conv, batch, sn, row0];
         let pipe = if k_conv == 4 {
             &self.ctx.pipelines.ssm_conv_silu_d3
         } else {
@@ -974,10 +1082,11 @@ impl<'a> Recorder<'a> {
         k_conv: u32,
         batch: u32,
     ) {
-        self.mamba2_conv_snap(x, x_off, x_stride, cw, cb, state, out, channels, k_conv, batch, None);
+        self.mamba2_conv_snap(x, x_off, x_stride, cw, cb, state, out, channels, k_conv, batch, None, 0);
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// `row0`: first token row in `x` and `out` (without `snap` only).
     pub fn mamba2_conv_snap(
         &mut self,
         x: &Buffer,
@@ -991,6 +1100,7 @@ impl<'a> Recorder<'a> {
         k_conv: u32,
         batch: u32,
         snap: Option<(&Buffer, u32)>,
+        row0: u32,
     ) {
         assert!(
             (2..=9).contains(&k_conv),
@@ -1000,7 +1110,7 @@ impl<'a> Recorder<'a> {
             Some((b, n)) if n > 0 => (b.buf, n),
             _ => (state.buf, 0u32),
         };
-        let pc = [channels, k_conv, batch, x_stride, x_off, snap_n];
+        let pc = [channels, k_conv, batch, x_stride, x_off, snap_n, row0];
         self.dispatch_raw(
             &self.ctx.pipelines.mamba2_conv,
             &[x.buf, cw.buf, cb.buf, state.buf, out.buf, snap_buf],
@@ -1035,7 +1145,7 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         self.mamba2_scan_snap(
-            xbc, zxd, dt_b, a, d, state, y, d_inner, conv_ch, in_w, n_head, n_group, d_state, batch, None,
+            xbc, zxd, dt_b, a, d, state, y, d_inner, conv_ch, in_w, n_head, n_group, d_state, batch, None, 0,
         );
     }
 
@@ -1057,6 +1167,7 @@ impl<'a> Recorder<'a> {
         d_state: u32,
         batch: u32,
         snap: Option<(&Buffer, u32)>,
+        row0: u32,
     ) {
         let head_dim = d_inner / n_head;
         assert!(
@@ -1067,8 +1178,8 @@ impl<'a> Recorder<'a> {
             Some((b, n)) if n > 0 => (b.buf, n),
             _ => (state.buf, 0u32),
         };
-        if snap_n > 0 || batch < 16 || !head_dim.is_multiple_of(16) {
-            let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch, snap_n];
+        if snap_n > 0 || row0 > 0 || batch < 16 || !head_dim.is_multiple_of(16) {
+            let pc = [d_inner, conv_ch, in_w, n_head, n_group, d_state, head_dim, batch, snap_n, row0];
             self.dispatch_raw(
                 &self.ctx.pipelines.mamba2_scan_tok,
                 &[xbc.buf, zxd.buf, dt_b.buf, a.buf, d.buf, state.buf, y.buf, snap_buf],
@@ -1223,6 +1334,100 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// SenseNova Loop's two residual streams (see `two_streams.comp`): what `flags` (`TWO_STREAMS_*`) says, for `batch`
+    /// rows of width `n`. `router` is the (weight, bias) of the next block's router.
+    #[allow(clippy::too_many_arguments)]
+    pub fn two_streams(
+        &mut self,
+        streams: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        coef: &Buffer,
+        router: Option<(&Buffer, &Buffer)>,
+        n: u32,
+        flags: u32,
+        iterations: u32,
+        pre_scale: f32,
+        batch: u32,
+    ) {
+        let (w, b) = router.unwrap_or((out, out));
+        self.dispatch_raw(
+            &self.ctx.pipelines.two_streams,
+            &[streams.buf, x.buf, out.buf, coef.buf, w.buf, b.buf],
+            bytemuck::cast_slice(&[n, flags, iterations, pre_scale.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// Raon-1's four residual streams (see `helmert_streams.comp`); `flags` as in `two_streams`. `router` is the weight
+    /// and the 17 bias + 4 scale values of the next block's router.
+    #[allow(clippy::too_many_arguments)]
+    pub fn helmert_streams(
+        &mut self,
+        streams: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        coef: &Buffer,
+        router: Option<(&Buffer, &Buffer)>,
+        n: u32,
+        flags: u32,
+        eps: f32,
+        magnitude: f32,
+        batch: u32,
+    ) {
+        let (w, b) = router.unwrap_or((out, out));
+        self.dispatch_raw(
+            &self.ctx.pipelines.helmert_streams,
+            &[streams.buf, x.buf, out.buf, coef.buf, w.buf, b.buf],
+            bytemuck::cast_slice(&[n, flags, eps.to_bits(), magnitude.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// GigaChat 4's gated RMS norm (`gated_norm.comp`) of `batch` rows of `x` from `row0` on, each the first `n` of
+    /// `stride` values. `norm` is the weight, the gate's up `[16][n]` and down `[n][16]` matrix. `add`: add the result to
+    /// `out` instead of storing it. Rows of `out` have the stride of `x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_norm(
+        &mut self,
+        x: &Buffer,
+        [w, up, down]: [&Buffer; 3],
+        out: &Buffer,
+        (n, stride): (u32, u32),
+        row0: u32,
+        add: bool,
+        eps: f32,
+        mul: f32,
+        batch: u32,
+    ) {
+        self.dispatch_raw(
+            &self.ctx.pipelines.gated_norm,
+            &[x.buf, w.buf, up.buf, down.buf, out.buf],
+            bytemuck::cast_slice(&[n, stride, stride, row0, add as u32, eps.to_bits(), mul.to_bits()]),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// `out = act(gate, up)` over `n` values: SiTU with the bounds `a` and `lin`, or, for `lin == 0`, SwiGLU of inputs
+    /// clamped to `a` (`glu_limited.comp`).
+    pub fn glu_limited(&mut self, gate: &Buffer, up: &Buffer, out: &Buffer, n: u32, a: f32, lin: f32) {
+        let groups = n.div_ceil(256);
+        self.dispatch_raw(
+            &self.ctx.pipelines.glu_limited,
+            &[gate.buf, up.buf, out.buf],
+            bytemuck::cast_slice(&[n, a.to_bits(), lin.to_bits()]),
+            groups.min(65535),
+            groups.div_ceil(65535),
+            1,
+        );
+    }
+
     /// `mixed[d] = mean_s xn[s][d] * sigmoid(gate[s][d])` over `hc` streams of `n` values.
     pub fn hc_gate_mix(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32) {
         self.hc_gate_mix_batch(xn, gate, mixed, n, hc, 1);
@@ -1246,7 +1451,12 @@ impl<'a> Recorder<'a> {
     pub fn hc_gate_mix_quant(&mut self, xn: &Buffer, gate: &Buffer, mixed: &Buffer, n: u32, hc: u32, batch: u32) {
         let total = batch as u64 * n as u64;
         let bytes = (total + total / 2).next_multiple_of(256);
-        if crate::select::prefill_q256() || !self.mmq || !n.is_multiple_of(32) || bytes > crate::select::Q8_SCRATCH_BYTES {
+        if crate::select::prefill_q256()
+            || !self.mmq
+            || !self.mmq_prefill
+            || !n.is_multiple_of(32)
+            || bytes > crate::select::Q8_SCRATCH_BYTES
+        {
             self.hc_gate_mix_batch(xn, gate, mixed, n, hc, batch);
             return;
         }
@@ -2012,9 +2222,10 @@ impl<'a> Recorder<'a> {
         r_steps: u32,
         eps: f32,
         decay_min: f32,
+        row0: u32,
         batch: u32,
     ) {
-        let pc = [n_heads, d_state, v_dim, r_steps, eps.to_bits(), decay_min.to_bits(), batch];
+        let pc = [n_heads, d_state, v_dim, r_steps, eps.to_bits(), decay_min.to_bits(), batch, row0];
         let total_rows = n_heads * v_dim;
         self.dispatch_raw(
             &self.ctx.pipelines.gdp_step,
@@ -2022,6 +2233,147 @@ impl<'a> Recorder<'a> {
             bytemuck::cast_slice(&pc),
             total_rows.div_ceil(32),
             1,
+            1,
+        );
+    }
+
+    /// `gdp_step` with `k_heads` query/key heads, each shared by `n_heads / k_heads` value heads (Dory 2.0). `qkv` rows
+    /// hold q `[k_heads][d_state]`, k `[r_steps][k_heads][d_state]`, v `[r_steps][n_heads][v_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_step_shared_keys(
+        &mut self,
+        [qkv, alpha, beta, dt_bias, ssm_a, state, out]: [&Buffer; 7],
+        [n_heads, k_heads, d_state, v_dim, r_steps]: [u32; 5],
+        eps: f32,
+        row0: u32,
+        batch: u32,
+    ) {
+        assert!(d_state <= 128 && r_steps <= 4 && v_dim.is_multiple_of(32), "gdp_step sizes");
+        let pc = [n_heads, d_state, v_dim, r_steps, eps.to_bits(), 0, batch, row0, k_heads];
+        self.dispatch_raw(
+            &self.ctx.pipelines.gdp_step_kh,
+            &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            (n_heads * v_dim).div_ceil(32),
+            1,
+            1,
+        );
+    }
+
+    /// `gdp_step` for Raon-1: one step, a decay per key dimension from `alpha` and `dt_bias` (`[n_heads][d_state]`) down to
+    /// `exp(lower)`, and a write gate of its own (`rda`). `qkv` rows hold q, k `[n_heads][d_state]`, v `[n_heads][v_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_step_vector_decay(
+        &mut self,
+        [qkv, alpha, beta, dt_bias, ssm_a, state, out, rda]: [&Buffer; 8],
+        [n_heads, d_state, v_dim]: [u32; 3],
+        eps: f32,
+        lower: f32,
+        row0: u32,
+        batch: u32,
+    ) {
+        assert!(d_state <= 128 && v_dim.is_multiple_of(32), "gdp_step sizes");
+        let pc = [n_heads, d_state, v_dim, 1, eps.to_bits(), lower.to_bits(), batch, row0];
+        self.dispatch_raw(
+            &self.ctx.pipelines.gdp_step_vd,
+            &[qkv.buf, alpha.buf, beta.buf, dt_bias.buf, ssm_a.buf, state.buf, out.buf, rda.buf],
+            bytemuck::cast_slice(&pc),
+            (n_heads * v_dim).div_ceil(32),
+            1,
+            1,
+        );
+    }
+
+    /// `ssm_conv_silu_rows` for `channels` of `all` channels, from `ch0` on: `x` holds rows of only those, while weight,
+    /// history and output are laid out for all.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_conv_silu_section(
+        &mut self,
+        x: &Buffer,
+        cw: &Buffer,
+        state: &Buffer,
+        out: &Buffer,
+        (ch0, channels, all): (u32, u32, u32),
+        k_conv: u32,
+        row0: u32,
+        rows: u32,
+    ) {
+        assert!(
+            (2..=9).contains(&k_conv),
+            "conv kernels keep at most 8 history taps (k_conv = {k_conv})"
+        );
+        let pc = [channels, k_conv, rows, 0, row0, ch0, all];
+        self.dispatch_raw(
+            &self.ctx.pipelines.ssm_conv_silu_sec,
+            &[x.buf, cw.buf, state.buf, out.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            channels.div_ceil(256),
+            1,
+            1,
+        );
+    }
+
+    /// `x += r * gate` (with `add = Some((r, gate))`), then `out = rms_norm(x) * w + shift`, for `batch` rows of `n` from
+    /// row `row0` of `x` and `r`; `out` starts at its row 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_norm(
+        &mut self,
+        x: &Buffer,
+        add: Option<(&Buffer, &Buffer)>,
+        w: &Buffer,
+        shift: Option<&Buffer>,
+        out: &Buffer,
+        n: u32,
+        eps: f32,
+        row0: u32,
+        batch: u32,
+    ) {
+        let (r, g) = add.unwrap_or((w, w));
+        let pc = [n, eps.to_bits(), add.is_some() as u32, shift.is_some() as u32, row0, 0];
+        self.dispatch_raw(
+            &self.ctx.pipelines.loop_norm,
+            &[x.buf, r.buf, g.buf, w.buf, shift.unwrap_or(w).buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// Input of a loop: `loop_in = state + input`, and `x = loop_in`, or with `cond = (w, shift, mix)`
+    /// `x = rms_norm(loop_in) * w + shift + input * mix`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_entry(
+        &mut self,
+        state: &Buffer,
+        input: &Buffer,
+        cond: Option<[&Buffer; 3]>,
+        loop_in: &Buffer,
+        x: &Buffer,
+        n: u32,
+        eps: f32,
+        batch: u32,
+    ) {
+        let [w, s, m] = cond.unwrap_or([input; 3]);
+        let pc = [n, eps.to_bits(), cond.is_none() as u32];
+        self.dispatch_raw(
+            &self.ctx.pipelines.loop_entry,
+            &[state.buf, input.buf, w.buf, s.buf, m.buf, loop_in.buf, x.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            batch,
+            1,
+        );
+    }
+
+    /// End of a loop: `x += r * gate`, `state += sigmoid(u + bias) * exit * (x - state)`, `x = state`.
+    pub fn loop_exit(&mut self, [x, r, gate, u, bias, exit, state]: [&Buffer; 7], n: u32, batch: u32) {
+        self.dispatch_raw(
+            &self.ctx.pipelines.loop_exit,
+            &[x.buf, r.buf, gate.buf, u.buf, bias.buf, exit.buf, state.buf],
+            bytemuck::cast_slice(&[n]),
+            n.div_ceil(256),
+            batch,
             1,
         );
     }

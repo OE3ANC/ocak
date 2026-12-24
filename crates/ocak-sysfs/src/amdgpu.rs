@@ -114,6 +114,17 @@ pub struct CpuInfo {
     pub logical_cpus: usize,
 }
 
+/// Physical CPU cores (Linux), counting each set of SMT siblings once.
+pub fn physical_cores() -> Option<usize> {
+    let mut cores = std::collections::HashSet::new();
+    for e in fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        if let Some(l) = read_trim(e.path().join("topology/thread_siblings_list")) {
+            cores.insert(l);
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
 fn read_trim(p: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(p).ok().map(|s| s.trim().to_string())
 }
@@ -192,15 +203,22 @@ impl GpuDevice {
     }
 }
 
+/// Memory the GPU driver keeps for reuse after a model is unloaded (`GPUReclaim`, recent kernels) counts as available:
+/// the next model's host buffers come out of it, and the kernel takes it back under pressure. `MemAvailable` leaves it out.
 pub fn parse_meminfo(text: &str) -> HostMemory {
     let mut m = HostMemory::default();
+    let mut gpu_pool = 0u64;
     for line in text.lines() {
         let mut it = line.split_whitespace();
         match (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) {
             (Some("MemTotal:"), Some(kb)) => m.total_bytes = kb.saturating_mul(1024),
             (Some("MemAvailable:"), Some(kb)) => m.available_bytes = kb.saturating_mul(1024),
+            (Some("GPUReclaim:"), Some(kb)) => gpu_pool = kb.saturating_mul(1024),
             _ => {}
         }
+    }
+    if m.available_bytes > 0 {
+        m.available_bytes = m.available_bytes.saturating_add(gpu_pool).min(m.total_bytes.max(m.available_bytes));
     }
     m
 }
@@ -248,6 +266,32 @@ pub fn host_memory() -> HostMemory {
     fs::read_to_string("/proc/meminfo").map(|t| parse_meminfo(&t)).unwrap_or_default()
 }
 
+/// True when any battery under `root` (normally `/sys/class/power_supply`) reports `Discharging`.
+pub fn on_battery_in(root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(root) else { return false };
+    for e in rd.flatten() {
+        let p = e.path();
+        let is_bat = read_trim(p.join("type")).is_some_and(|t| t.eq_ignore_ascii_case("battery"))
+            || e.file_name().to_str().is_some_and(|n| n.starts_with("BAT"));
+        if is_bat && read_trim(p.join("status")).is_some_and(|s| s.eq_ignore_ascii_case("discharging")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the system is currently running on battery power (Linux `/sys/class/power_supply`).
+pub fn on_battery() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        on_battery_in(Path::new("/sys/class/power_supply"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub fn cpu_info() -> CpuInfo {
     #[cfg(target_arch = "x86_64")]
     let (avx2, fma, f16c) = (
@@ -273,6 +317,22 @@ mod tests {
         let m = parse_meminfo("MemTotal:       1000 kB\nMemFree: 5 kB\nMemAvailable:    400 kB\n");
         assert_eq!(m.total_bytes, 1000 * 1024);
         assert_eq!(m.available_bytes, 400 * 1024);
+        let pool = |kb: u64| parse_meminfo(&format!("MemTotal: 1000 kB\nMemAvailable: 400 kB\nGPUReclaim: {kb} kB\n")).available_bytes;
+        assert_eq!((pool(300), pool(5000)), (700 * 1024, 1000 * 1024));
+    }
+
+    #[test]
+    fn battery_status_detection() {
+        let root = std::env::temp_dir().join(format!("ocak-bat-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bat = root.join("BAT0");
+        fs::create_dir_all(&bat).unwrap();
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("status"), "Full\n").unwrap();
+        assert!(!on_battery_in(&root));
+        fs::write(bat.join("status"), "Discharging\n").unwrap();
+        assert!(on_battery_in(&root));
+        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn discovery_on_fake_tree() {

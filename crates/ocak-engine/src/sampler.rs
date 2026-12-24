@@ -72,6 +72,10 @@ impl Sampler {
         }
     }
 
+    pub fn params(&self) -> &SamplerParams {
+        &self.p
+    }
+
     fn next_u64(&mut self) -> u64 {
         // splitmix64
         self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
@@ -342,7 +346,13 @@ impl Sampler {
         }
         let mut cand = std::mem::take(&mut self.cand_buf);
         let floor = mx - 30.0 * p.temperature.max(1e-6);
-        collect_ge_finite(logits, floor, &mut cand);
+        if p.top_k > 0 && p.top_k <= 1024 {
+            // As in `sample`: at a high temperature the floor alone keeps most of the vocabulary.
+            top_k_scan_into(logits, p.top_k, &mut cand);
+            cand.retain(|c| c.1 >= floor);
+        } else {
+            collect_ge_finite(logits, floor, &mut cand);
+        }
         if cand.is_empty() {
             self.cand_buf = cand;
             return (0, draft_tok == 0);

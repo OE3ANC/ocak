@@ -65,6 +65,8 @@ pub struct ArchSpec {
     pub ffn_norm_suffix: &'static str,
     /// Gated GELU (tanh) instead of SwiGLU.
     pub act_gelu: bool,
+    /// With `act_gelu`: the exact (erf) GELU instead of the tanh form.
+    pub gelu_erf: bool,
     /// Multiply token embeddings by `sqrt(n_embd)`.
     pub scale_embd_sqrt: bool,
     /// Apply `rope_freqs.weight` on full-attention layers when present.
@@ -132,6 +134,7 @@ impl ArchSpec {
             may_have_post_norms: false,
             ffn_norm_suffix: "ffn_norm.weight",
             act_gelu: false,
+            gelu_erf: false,
             scale_embd_sqrt: false,
             use_rope_factors: false,
             use_rope_mscale: false,
@@ -228,6 +231,16 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("lfm2")
     },
     ArchSpec {
+        // Liquid LFM2 / LFM2.5 MoE (8B-A1B, 24B-A2B): LFM2 whose layers after the leading dense ones have routed
+        // experts (sigmoid router with a selection bias, no shared expert).
+        layout: LayerLayout::ShortConvHybrid,
+        moe: MoeStyle::SigmoidShared,
+        use_rope_factors: true,
+        hip_spills_experts: true,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("lfm2moe")
+    },
+    ArchSpec {
         layout: LayerLayout::ShortConvHybrid,
         attn_gate: AttnGateStyle::HeadScalar,
         may_have_post_norms: true,
@@ -235,11 +248,31 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("lfm3")
     },
     ArchSpec {
+        // iFlytek Spark X2.5 / X2.6 (1.7B, 4B): sliding-window layers with full RoPE, global layers with RoPE on a
+        // quarter of each head, per-head sigmoid output gate, gated GELU (erf), fused `attn_qkv`.
+        layout: LayerLayout::PeriodicSwa,
+        attn_gate: AttnGateStyle::HeadScalar,
+        act_gelu: true,
+        gelu_erf: true,
+        hip_supported: false,
+        ..ArchSpec::base("spark2_5")
+    },
+    ArchSpec {
         layout: LayerLayout::DeltaNetHybrid,
         attn_gate: AttnGateStyle::InterleavedQ,
         ffn_norm_suffix: "post_attention_norm.weight",
         supports_mtp_drafter: true,
         ..ArchSpec::base("qwen35")
+    },
+    ArchSpec {
+        // SenseNova Loop: the Qwen3.5 layers with a range of them run several times and two residual streams in that
+        // range (`ModelConfig::{layer_src, mhc}`).
+        layout: LayerLayout::DeltaNetHybrid,
+        attn_gate: AttnGateStyle::InterleavedQ,
+        ffn_norm_suffix: "post_attention_norm.weight",
+        supports_mtp_drafter: true,
+        hip_supported: false,
+        ..ArchSpec::base("sensenova_loop")
     },
     ArchSpec {
         layout: LayerLayout::DeltaNetHybrid,
@@ -258,7 +291,8 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         attn_gate: AttnGateStyle::InterleavedQ,
         use_rope_sections: true,
         custom_exec: true,
-        hip_supported: false,
+        hip_supported: true,
+        hip_spills_experts: true,
         ..ArchSpec::base("qwen4exp")
     },
     ArchSpec {
@@ -344,6 +378,22 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         ..ArchSpec::base("bienenelfe1")
     },
     ArchSpec {
+        // Flint 1.1 (40B, 2.5B active): 513-token sliding-window layers with RoPE, NoPE global layers, QK-norm, per-head
+        // attention sinks, 256 sigmoid-routed experts plus a shared one.
+        layout: LayerLayout::PeriodicSwa,
+        moe: MoeStyle::SigmoidShared,
+        nope_global: true,
+        hip_supported: false,
+        moe_vram_reserve_mb: 1024,
+        ..ArchSpec::base("flint")
+    },
+    ArchSpec {
+        // Aion 2.3B / Relic-Y2K 20B: Qwen3 with a sliding window on four of five layers, which have their own RoPE base.
+        layout: LayerLayout::PeriodicSwa,
+        hip_supported: false,
+        ..ArchSpec::base("aion")
+    },
+    ArchSpec {
         // Meta Muse Glimmer (30B, 1.5): dense; 3 sliding-window layers with interleaved RoPE per NoPE global layer,
         // sandwich norms (post-norm eps 1e-8), QK-norm (query norm carries `qk_scale_factor`), elementwise sigmoid
         // output gate, RMS-normed input embeddings, logit multiplier then soft-cap.
@@ -360,6 +410,28 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         image_linear_positions: true,
         image_pad_token: "<|patch|>",
         ..ArchSpec::base("muse-glimmer")
+    },
+    ArchSpec {
+        // NVIDIA Nemotron-Labs-Dory 2.0: a block of Gated Delta Product, attention and squared-ReLU layers that runs
+        // several times per token (`dory2_exec.rs`).
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("dory2")
+    },
+    ArchSpec {
+        // GigaChat 4 (37B, 4B active) and Raon-1 mini (29B, 4B active): gated delta attention, multi-head latent
+        // attention and routed experts (`delta_mla_exec.rs`).
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        allows_custom_rope_scaling: true,
+        ..ArchSpec::base("gigachat4")
+    },
+    ArchSpec {
+        moe: MoeStyle::Custom,
+        custom_exec: true,
+        hip_supported: false,
+        ..ArchSpec::base("raon1")
     },
     ArchSpec {
         // NVIDIA Nemotron-H (dense) and Nemotron 3 (MoE): Mamba2 + GQA without positional encoding + squared-ReLU FFN

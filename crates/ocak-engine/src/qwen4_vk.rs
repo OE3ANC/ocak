@@ -355,6 +355,48 @@ struct SeqSet {
     pos3_all: Buffer,
     ple_hist: Buffer,
     cpu: crate::qwen4_exec::State,
+    /// Per-slot MTP drafter state (own KV / indexer caches and capacity), swapped with `GMtp` around a step.
+    mtp: Option<MtpSlot>,
+    /// Deferred single-row drafter KV gap-fills belonging to this slot (see `pending_mtp_warm`).
+    pending_warm: Vec<(Vec<f32>, u32, usize)>,
+}
+
+/// One allocation plan is used both for placement and for creating the buffers.
+#[derive(Clone, Copy)]
+struct DraftLayout {
+    cap: usize,
+    kv: u64,
+    index: Option<(u64, u64)>,
+    raw_gtt: bool,
+}
+
+impl DraftLayout {
+    fn vram(self) -> u64 {
+        self.kv + self.index.map_or(0, |(raw, pooled)| pooled + if self.raw_gtt { 0 } else { raw })
+    }
+}
+
+#[test]
+fn slot_mtp_budget_counts_only_device_buffers() {
+    let mut plan = DraftLayout {
+        cap: 256,
+        kv: 4096,
+        index: Some((1024, 512)),
+        raw_gtt: false,
+    };
+    assert_eq!(plan.vram(), 5632);
+    plan.raw_gtt = true;
+    assert_eq!(plan.vram(), 4608);
+    plan.index = None;
+    assert_eq!(plan.vram(), 4096);
+}
+
+/// Per-slot buffers of the native MTP drafter block (Qwen4 multi-slot MTP).
+struct MtpSlot {
+    kv: Buffer,
+    raw: Option<Buffer>,
+    pooled: Option<Buffer>,
+    cap: usize,
 }
 
 /// One row of a multi-slot decode step: the sequence's slot, its cache position and its RoPE position.
@@ -624,7 +666,7 @@ fn dgpu_free(ctx: &VkContext) -> Option<u64> {
 
 /// Whether `bytes` more fit in VRAM with 256 MiB left free (true without a figure: there only a failed allocation
 /// tells).
-fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
+pub(crate) fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
     dgpu_free(ctx).is_none_or(|free| free >= bytes + (256 << 20))
 }
 
@@ -1689,7 +1731,18 @@ impl Qwen4VkExec {
         swap(&mut self.cap, &mut s.cap);
         swap(&mut self.seq_gtt, &mut s.gtt);
         self.cpu.swap_state(&mut s.cpu);
-        self.pending_mtp_warm.clear();
+        // The MTP drafter's own caches travel with the sequence: each slot has its own drafter state.
+        if let (Some(m), Some(ms)) = (&mut self.mtp, &mut s.mtp) {
+            if let GMixer::Full { kv, idx, .. } = &mut m.layer.mixer {
+                swap(kv, &mut ms.kv);
+                if let (Some(ix), Some(raw), Some(pooled)) = (idx.as_mut(), ms.raw.as_mut(), ms.pooled.as_mut()) {
+                    swap(&mut ix.raw, raw);
+                    swap(&mut ix.pooled, pooled);
+                }
+            }
+            swap(&mut m.cap, &mut ms.cap);
+        }
+        swap(&mut self.pending_mtp_warm, &mut s.pending_warm);
     }
 
     /// Copies the working sequence's state into `set` (`to_set`) or back, each buffer up to the smaller of the two sizes:
@@ -1731,14 +1784,22 @@ impl Qwen4VkExec {
 
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
     fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
-        // OCAK_QWEN4_SLOT_GTT=1 puts every slot state in GTT (tests the fallback).
-        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, self.seq_vram_bytes(cap)) {
-            return self.new_seq_in(cap, true);
+        let draft = self.mtp.as_ref().filter(|_| crate::engine::slot_mtp_enabled()).and_then(|m| {
+            let GMixer::Full { kv, idx, .. } = &m.layer.mixer else {
+                return None;
+            };
+            Some(DraftLayout {
+                cap: m.cap,
+                kv: kv.size(),
+                index: idx.as_ref().map(|i| (i.raw.size(), i.pooled.size())),
+                raw_gtt: crate::qwen4_exec::qwen4_raw_in_gtt(),
+            })
+        });
+        let bytes = self.seq_vram_bytes(cap).saturating_add(draft.map_or(0, DraftLayout::vram));
+        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, bytes) {
+            return self.new_seq_in(cap, true, draft);
         }
-        match self.new_seq_in(cap, false) {
-            Ok(s) => Ok(s),
-            Err(_) => self.new_seq_in(cap, true),
-        }
+        self.new_seq_in(cap, false, draft).or_else(|_| self.new_seq_in(cap, true, draft))
     }
 
     /// VRAM one sequence's caches take at `cap` tokens when they are not in GTT.
@@ -1768,7 +1829,7 @@ impl Qwen4VkExec {
         bytes
     }
 
-    fn new_seq_in(&self, cap: usize, gtt: bool) -> Result<SeqSet, EngineError> {
+    fn new_seq_in(&self, cap: usize, gtt: bool, draft: Option<DraftLayout>) -> Result<SeqSet, EngineError> {
         let ctx = &self.ctx;
         let z = |n: usize| if gtt { zeros_gtt(ctx, n) } else { zeros(ctx, n) };
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
@@ -1805,6 +1866,33 @@ impl Qwen4VkExec {
                 }
             }
         }
+        // Parked snapshots never carry draft buffers: resumed requests warm a new drafter.
+        let mtp = if let Some(plan) = draft {
+            let kv = if gtt {
+                ctx.create_gtt_buffer(plan.kv)
+            } else {
+                ctx.create_device_buffer(plan.kv)
+            }
+            .map_err(be)?;
+            let (raw, pooled) = if let Some((r, p)) = plan.index {
+                let raw = if gtt || plan.raw_gtt {
+                    zeros_gtt(ctx, r as usize / 4)?
+                } else {
+                    zeros(ctx, r as usize / 4)?
+                };
+                (Some(raw), Some(z(p as usize / 4)?))
+            } else {
+                (None, None)
+            };
+            Some(MtpSlot {
+                kv,
+                raw,
+                pooled,
+                cap: plan.cap,
+            })
+        } else {
+            None
+        };
         Ok(SeqSet {
             cap,
             gtt,
@@ -1813,7 +1901,26 @@ impl Qwen4VkExec {
             pos3_all: z((cap + self.pb_pad) * 3)?,
             ple_hist: z(self.b.ple_hist.size() as usize / 4)?,
             cpu: Default::default(),
+            mtp,
+            pending_warm: Vec::new(),
         })
+    }
+
+    /// Host memory of a parked sequence with room for `cap` tokens (the buffers of `new_seq_in`).
+    fn parked_seq_bytes(&self, cap: usize) -> u64 {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kv = (cap.div_ceil(16) + 1) * ocak_vk::kv_page_words(n_kv, hd) * 4;
+        let index = (cap + self.pb_pad + cap / kpool.max(1) + 8) * idx_dim * 4;
+        let layers: u64 = self
+            .layers
+            .iter()
+            .map(|l| match &l.mixer {
+                GMixer::Full { idx, .. } => (kv + if idx.is_some() { index } else { 0 }) as u64,
+                GMixer::Linear { conv_state, ssm_state, .. } => conv_state.size() + ssm_state.size(),
+            })
+            .sum();
+        layers + ((cap + self.pb_pad) * 12) as u64 + self.b.ple_hist.size()
     }
 
     /// Makes room for `need` tokens in slot `id`'s caches (grown in place through the working set).
@@ -3113,6 +3220,12 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    /// Whether a prompt chunk of `bt` tokens copies this layer's experts to VRAM before its matmuls.
+    fn copies_experts(&self, e: &GExp, bt: u32) -> bool {
+        let types = [e.gate.ty, e.up.ty, e.down.ty];
+        e.in_gtt && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
+    }
+
     /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
     /// VRAM staging copy of all their experts).
     fn grouped_for(e: &GExp, bt: u32) -> bool {
@@ -3159,7 +3272,8 @@ impl Qwen4VkExec {
         // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
         let grouped = !multi && Self::grouped_for(e, bt);
         if grouped {
-            let (wg, wu, wd) = match (pre.or(self.stage.as_ref()), e.in_gtt) {
+            let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
+            let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
                     rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
@@ -3172,7 +3286,7 @@ impl Qwen4VkExec {
             rec.barrier();
             let list = Some(&b.moe_list);
             // Stage the down experts alongside the gate/up matmuls; the barrier after gate/up synchronises it.
-            if let (Some(st), true, None) = (&self.stage, e.in_gtt, pre) {
+            if let (Some(st), true, None) = (stage, e.in_gtt, pre) {
                 rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
             }
             rec.qmm_grouped(
@@ -3377,8 +3491,6 @@ impl Qwen4VkExec {
                 let e = self.cpu.begin_input(inp.hist_tok, row.pos, inp.rope);
                 self.cpu.swap_state(&mut set.cpu);
                 ple_embs.push(e?);
-            } else {
-                ple_embs.push(self.cpu.begin_input(inp.hist_tok, pos0 + i, inp.rope)?);
             }
             if inp.emb.len() != n {
                 return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
@@ -3393,13 +3505,25 @@ impl Qwen4VkExec {
         self.chunk_rope0 = first;
         self.chunk_mrope = tokens.iter().enumerate().any(|(i, t)| t.rope != [(first + i as i64) as i32; 3]);
         let triples: Vec<i32> = tokens.iter().flat_map(|t| t.rope).collect();
+        // Prefill computes the PLE embeddings of the whole chunk in one parallel pass: the n-gram table reads are
+        // random and dominated by their latency, so overlapping all tokens beats one parallel region per token.
+        let batch_pe: Option<Vec<f32>> = if multi {
+            None
+        } else {
+            let hist: Vec<(u32, [i32; 3])> = tokens.iter().map(|inp| (inp.hist_tok, inp.rope)).collect();
+            self.cpu.begin_inputs_batch(&hist, pos0)?
+        };
         laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
                                                    // Decode-sized chunks put their small inputs into the same command buffer; prefill chunks upload them first.
         let small = bt <= 4;
         let mut pe: Vec<f32> = Vec::new();
         if self.ple_layer.is_some() {
-            for e in &ple_embs {
-                pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+            if let Some(flat) = batch_pe {
+                pe = flat;
+            } else {
+                for e in &ple_embs {
+                    pe.extend_from_slice(e.as_deref().unwrap_or(&[]));
+                }
             }
         }
         if !small {
@@ -3465,7 +3589,7 @@ impl Qwen4VkExec {
                     n_layers
                 };
                 (0..ffn_layers)
-                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| e.in_gtt && Self::grouped_for(e, bt)))
+                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| self.copies_experts(e, bt)))
                     .collect()
             }
             _ => Vec::new(),
@@ -3509,7 +3633,14 @@ impl Qwen4VkExec {
             } else if !small && il > 0 && il % split_every == 0 {
                 // A full prefill chunk is one long GPU job; amdgpu kills jobs that run past its hang timeout (2 s by
                 // default), which a 2048-token chunk deep into a long prompt can reach on mid-range cards (issue #8).
-                rec.split().map_err(be)?;
+                if rec.can_split() {
+                    rec.split().map_err(be)?;
+                } else {
+                    // Profiling, or a driver without push descriptors.
+                    rec.finish_and_wait().map_err(be)?;
+                    rec = ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(defer_barriers());
+                }
             }
             if pending_cpu {
                 rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
@@ -3910,7 +4041,11 @@ impl Executor for Qwen4VkExec {
         if len == 0 || len > self.cap {
             return Ok(false);
         }
-        let Ok(mut set) = self.new_seq_in(len.next_multiple_of(16), true) else {
+        let cap = len.next_multiple_of(16);
+        if !crate::gpu_mem::host_has_room(self.parked_seq_bytes(cap)) {
+            return Ok(false);
+        }
+        let Ok(mut set) = self.new_seq_in(cap, true, None) else {
             return Ok(false);
         };
         self.copy_seq(&set, true)?;

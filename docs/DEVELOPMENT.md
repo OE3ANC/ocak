@@ -52,6 +52,18 @@ The HIP layouts have their own test (`cargo test --release -p ocak-hip hip_kv_la
 `ocak kv-probe [--backend vk|hip] --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two
 KV variants (or any numerics change) can be compared by cosine and KL; `OCAK_PARITY_CTX` enlarges the parity test's context.
 
+`ocak depth-probe --model M --prompt-file F --out X.json --depths 1000,16000,60000` records the predictions at several
+context lengths of one long text. `scripts/depth_compare.py ref URL X.json R.json` asks a running llama-server for the
+same positions, and `scripts/depth_compare.py cmp R.json X.json` prints KL, top-1 agreement and the loss on the real next
+token per depth. Run it for every new architecture: an error in the RoPE scaling or the sliding window barely shows on a
+short prompt and ruins a long one. Compare a difference with what a harmless change (another batch size or expert
+placement) does to the same engine before calling it a bug.
+
+The models offered on a first start are the list in `crates/ocak-server/src/starter.rs`, best first; the picks come from
+the real fit check on built-in copies of their headers. To add or replace one, run `scripts/starter_headers.py` on the
+tested file, add the entry, and run `OCAK_STARTER_MODELS=~/models cargo test -p ocak-server starter -- --nocapture`: it
+compares the copies with the files and prints the picks for a range of PCs.
+
 Before a release (or after changing the server, model swapping or the multimodal paths), also soak the server:
 
 ```bash
@@ -96,6 +108,13 @@ The clippy command used there:
 cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 ```
+
+`cargo test -p ocak-vk --lib -- shader_limits` reads the compiled shaders and fails when one needs more shared memory
+than 32 KB without being listed as having a smaller build (AMD allows 64 KB, NVIDIA 48 KB, and drivers do not report
+it). Run the GPU tests with `OCAK_NO_FDOT2=1 OCAK_VK_SHARED_MAX=49152` (or `32768`) to use the builds other GPUs get.
+
+`.github/workflows/audit.yml` runs `cargo audit` when the dependencies change and every Monday. Release packages include
+`THIRD-PARTY-LICENSES.txt`, written by `ci/third_party_licenses.py`.
 
 ## Performance work
 
@@ -192,6 +211,31 @@ Decided against, or not possible here, with the reason:
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
+- **LFM2 MoE (`lfm2moe`)** and **Spark X2.5 (`spark2_5`)**: `ArchSpec` entries on the generic executors. Checked against
+  llama.cpp (CPU) with `depth-probe` on 32 tokens per depth. Spark 4B Q4_K_XL: KL 0.001-0.002 at 300 to 4000 tokens on CPU
+  and Vulkan. LFM2.5-8B-A1B: 0.0027 with BF16 (all top-1 equal), but 0.009-0.012 with Q8_0 and 0.015-0.035 with Q4_K_M: its
+  router reacts to rounding, our own CPU and Vulkan runs differ by 0.014 there. Experts in host memory give the same
+  logits as in VRAM. LFM2.5-24B-A2B Q4_K_M: 0.04 against llama.cpp, 0.023 between our Vulkan and CPU runs. Not tested:
+  Spark 1.7B and X2.6.
+- **Dory 2.0 (`dory2`)**: `dory2_exec.rs` (configuration, loop conditioning, CPU reference) and `dory2_vk.rs`. The
+  condition of a layer depends only on the loop number and the loop count, so scale, shift, gate and adapter gate are
+  computed on the CPU at load, one set per layer and loop (`LoopPlan`); on the GPU they are vectors of `loop_norm`,
+  `loop_entry` and `loop_exit`. `gdp_step_kh` is NemoChonk's `gdp_step` with key heads shared by groups of value heads.
+  Checked against llama.cpp PR #32766 (CPU, Q4_K_M) with `depth-probe`: KL 0.002-0.006 and nearly the same loss at 3 to 6000
+  tokens (BF16: 0.0002-0.0006, all top-1 equal), Vulkan against our CPU 0.0006-0.0011. Drafting with one loop (NVIDIA's self-speculation) is not implemented: a
+  one-loop token costs 9 ms of the 21 ms of a four-loop one on an RX 6700 XT, which leaves next to nothing to win.
+- **GigaChat 4 (`gigachat4`)** and **Raon-1 (`raon1`)**: `delta_mla_exec.rs` (configuration, CPU reference) and
+  `delta_mla_vk.rs`: DeltaNet layers (`gdp_step_kh`; `gdp_step_vd` with Raon's decay per channel and write gate) and MLA
+  layers on `mla_attn` / `mla_mha_prefill`. `helmert_streams` mixes Raon's four residual streams, `gated_norm` is
+  GigaChat's norm, `glu_limited` both clamped activations. Checked against llama.cpp (CPU, Q4_K_M) with `depth-probe`, 32
+  tokens per depth: GigaChat KL 0.009 / 0.023 / 0.012 at 300 / 1500 / 4000 tokens (top-1 equal on 31-32), Raon 0.003 /
+  0.003 / 0.006; our CPU 0.009 and 0.003 at 300. `delta_mla_cpu_and_vk_match` runs both on small synthetic models. The
+  per-head key projection reads 128 of every 192 query values: its input stride is the key width, not the matrix width.
+- **Flint (`flint`)**, **Aion / Relic-Y2K (`aion`)** and **SenseNova Loop (`sensenova_loop`)**: `ArchSpec` entries on the
+  generic executors. Same check: Loop KL 0.009-0.012, Relic 0.0003-0.001. Loop's two residual streams are `two_streams`.
+  Flint Q4_K_M: 0.01-0.025 at 300 to 700 tokens, but 0.1-0.7 on windows that hold a few unstable tokens (KL above 1 on
+  each of them). Our exact CPU, integer CPU and Vulkan runs disagree with each other by as much on the same tokens, so
+  this looks like its router reacting to rounding; it was not confirmed with a higher-precision file (43 GB in Q8_0).
 - **Nemotron-H (`nemotron_h_moe`, `nemotron_h`)**: `nemotron_h_exec.rs` (CPU reference) and `nemotron_h_vk.rs`
   (Vulkan): Mamba2 layers with `mamba2_conv` (strided xBC input, conv bias) and `mamba2_scan` (one workgroup per head,
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the
@@ -203,8 +247,8 @@ Decided against, or not possible here, with the reason:
   and off, 7 layers on the CPU) and across server requests (the recurrent state is reset per request). Chat renders the model's own
   template (`<think>\n` opened by the prompt, the system turn always present, tools declared in its XML layout) and
   tool calls use the Qwen4 dialect; that template needed `none is iterable` to be false, as in Python Jinja. No HIP
-  path (`--backend hip` loads Vulkan), no slots or MTP; prefill submissions split every 8 layers
-  (`OCAK_NEMOTRON_PREFILL_SPLIT`), chunk `OCAK_NEMOTRON_PB` (512). Decode is bound by expert reads over PCIe, so VRAM
+  path (`--backend hip` loads Vulkan), no MTP; slots on Vulkan (`seq_store.rs`); prefill submissions hold at most 8 layers
+  (`OCAK_NEMOTRON_PREFILL_SPLIT`), fewer when they would run long (`SubmitPacer`), chunk `OCAK_NEMOTRON_PB` (1024). Decode is bound by expert reads over PCIe, so VRAM
   layers are demoted to GTT until each GTT layer has `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots: 7 VRAM + 16 GTT with
   30 slots decodes 51 tok/s on generated text against 42 with 10 + 13 and 7 slots, for ~10% of prefill. Dense
   `nemotron_h` is untested (no model here); Mamba2 shapes beyond the kernels (head_dim > 64 or d_state > 128)

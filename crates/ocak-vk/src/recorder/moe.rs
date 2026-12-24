@@ -121,6 +121,11 @@ impl<'a> Recorder<'a> {
         m: u32,
         slice_bytes: u64,
     ) {
+        // The expert ids are GPU data (clamped to the expert count by the router); one slice must hold the matrix.
+        assert!(
+            ty.row_bytes(k) as u64 * m as u64 <= slice_bytes && slice_bytes <= w.size,
+            "an expert of {k} x {m} {ty:?} weights does not fit its {slice_bytes}-byte slice: the model file's shapes and metadata disagree"
+        );
         let pc = [
             slot_base,
             off_u32(x_off),
@@ -343,13 +348,17 @@ impl<'a> Recorder<'a> {
         list: Option<&Buffer>,
         cols: u32,
     ) -> bool {
+        assert!(
+            !k.is_multiple_of(32) || (ty.row_bytes(k) as u64 * m as u64 <= slice_bytes && w_off + slice_bytes * n_groups as u64 <= w.size),
+            "{n_groups} groups of {k} x {m} {ty:?} weights do not fit their tensor: the model file's shapes and metadata disagree"
+        );
         let i = qmmt_index(ty);
         if !k.is_multiple_of(32) {
             return false;
         }
         let use_list = list.is_some() as u32;
         let lbuf = list.map(|b| b.buf).unwrap_or(self.ctx.iq_buf);
-        if let Some(qi) = qmmq_index(ty) {
+        if let Some(qi) = self.mmq_prefill.then(|| qmmq_index(ty)).flatten() {
             if x_stride == k && w_off.is_multiple_of(4) && slice_bytes.is_multiple_of(4) {
                 if let Some(q_off) = self.quantize_q8(x, x_off, k, x_rows) {
                     let n = x_rows as u64 * k as u64;

@@ -1,5 +1,7 @@
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
+use crate::expert_cache::copy_experts_first;
+use crate::fit::{CpuSplit, Rates};
 use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, Recorder, VkContext, WType};
 use std::collections::HashMap;
@@ -33,8 +35,28 @@ struct SlotRow {
 /// so models that fill more than half of VRAM keep 256.
 const PREFILL_BATCH: usize = 512;
 const PREFILL_BATCH_TIGHT: usize = 256;
-/// Layers recorded per queue submit during batched prefill. Splitting a chunk across several
-/// submits keeps each one far below amdgpu's ~2 s TDR timeout even on 64-layer 27B models.
+/// Largest prefill batch of MoE models: each expert gets few rows of a batch, and layers with host-resident experts copy
+/// all of them to VRAM once per batch. RX 6700 XT, 2.5K-token prompts, 256 -> 1024 -> 2048: Qwen3-30B-A3B 397 -> 963 ->
+/// 1173 tok/s, MiniCPM5-15B-A2.5B 1764 -> 2336 -> 2418. Dense models gain nothing.
+const PREFILL_BATCH_MOE: usize = 2048;
+/// VRAM left free next to the batch buffers of a MoE model.
+const PREFILL_BATCH_MARGIN: u64 = 384 << 20;
+
+/// Prompt batches below this read host-resident experts in place (`copy_experts_first`): break-even at about 190 tokens
+/// for Qwen3-30B-A3B Q4_K_M, 220 for gpt-oss-20b, 270 for Gemma 4 26B.
+const STAGE_MIN_ROWS: u32 = 160;
+
+/// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
+/// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
+/// batch would overwrite keys that its first rows still attend to.
+fn moe_prefill_batch(free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
+    let mut pb = ring_chunk.map_or(PREFILL_BATCH_MOE, |c| c.min(PREFILL_BATCH_MOE));
+    while pb > PREFILL_BATCH_TIGHT && pb as u64 * row_bytes + PREFILL_BATCH_MARGIN > free {
+        pb /= 2;
+    }
+    pb
+}
+/// Most layers recorded per queue submit during batched prefill; `SubmitPacer` lowers it as the context grows.
 const LAYERS_PER_SUBMIT: usize = 8;
 /// Prefill chunk used when some layer weight format has no tiled matmul kernel.
 /// Max tokens in one MTP verification (current token + drafts).
@@ -212,11 +234,217 @@ struct VkG4Moe {
     post2: Buffer,
 }
 
+/// The FFN neurons of a dense layer whose weights stay in host memory (`OCAK_CPU_FFN`). During decode the CPU computes them
+/// while the GPU computes the others; for prompts the GPU reads the same buffers.
+struct CpuFfn {
+    neurons: usize,
+    /// gate, up, down
+    w: [ocak_vk::SharedBuffer; 3],
+    ty: [ocak_gguf::GgmlType; 3],
+    gpu: [WeightBuf; 3],
+    /// More neurons in host memory, which the GPU computes in decode as well: it reads them while the CPU works on its
+    /// own. Without that the GPU idles for most of a layer and its clock drops to a fifth.
+    pcie: Option<[WeightBuf; 3]>,
+}
+
+/// What GPU and CPU share for `CpuFfn`, and the CPU's scratch.
+struct CpuFfnIo {
+    /// FFN input, then the sequence number of the layer it belongs to.
+    xn: ocak_vk::SharedBuffer,
+    o: ocak_vk::SharedBuffer,
+    seq: u32,
+    /// The layer whose neurons the CPU still has to compute, and its input's sequence number.
+    due: Option<(usize, u32)>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+    pool: rayon::ThreadPool,
+}
+
+impl CpuFfn {
+    fn run(&self, c: &ModelConfig, io: &mut CpuFfnIo) {
+        let (ne, nf) = (c.n_embd, self.neurons);
+        let CpuFfnIo {
+            xn,
+            o,
+            gate,
+            up,
+            act,
+            pool,
+            ..
+        } = io;
+        let [wg, wu, wd] = &self.w;
+        let [tg, tu, td] = self.ty;
+        let x: &[f32] = bytemuck::cast_slice(&xn.bytes()[..ne * 4]);
+        let o: &mut [f32] = bytemuck::cast_slice_mut(&mut o.bytes_mut()[..ne * 4]);
+        pool.install(|| {
+            ocak_cpu::gemv::gemv(tg, wg.bytes(), x, gate, ne, nf);
+            ocak_cpu::gemv::gemv(tu, wu.bytes(), x, up, ne, nf);
+            if c.gelu_erf {
+                ocak_cpu::ops::geglu_erf(gate, up, act);
+            } else if c.act_gelu {
+                ocak_cpu::ops::geglu(gate, up, act);
+            } else {
+                ocak_cpu::ops::swiglu(gate, up, act);
+            }
+            ocak_cpu::gemv::gemv(td, wd.bytes(), act, o, nf, ne);
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Split the FFNs of the next model loaded on this thread like this, whether it fits in VRAM or not.
+    pub(crate) static TEST_CPU_SPLIT: std::cell::Cell<Option<CpuSplit>> = const { std::cell::Cell::new(None) };
+}
+
+/// Times both ways of computing with weights in host memory on this machine (about 0.1 s), with the model's own FFN
+/// matrices. Also returns the threads the CPU was fastest with: one per core usually, as memory is the limit.
+fn measure_rates(ctx: &Arc<VkContext>, g: &GgufFile) -> Option<(Rates, rayon::ThreadPool)> {
+    // More than any L3 cache holds.
+    const CPU_BYTES: usize = 256 << 20;
+    const COPY_BYTES: u64 = 64 << 20;
+    let mut mats = Vec::new();
+    let mut total = 0;
+    for t in g.tensors.iter().filter(|t| t.name.ends_with(".ffn_up.weight")) {
+        if total >= CPU_BYTES {
+            break;
+        }
+        let raw = g.tensor_data(t);
+        // The memory the CPU will read from in earnest; an error here also means the split cannot work.
+        let mut sh = ctx.create_shared_buffer(raw.len() as u64).ok()?;
+        sh.bytes_mut()[..raw.len()].copy_from_slice(raw);
+        total += raw.len();
+        mats.push((t, sh));
+    }
+    let k = mats.iter().map(|(t, _)| t.n_cols()).max()?;
+    let m = mats.iter().map(|(t, _)| t.n_rows()).max()?;
+    let x: Vec<f32> = (0..k).map(|i| (i % 101) as f32 * 0.01 - 0.5).collect();
+    let mut y = vec![0f32; m];
+    let threads = match std::env::var("RAYON_NUM_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) if n > 0 => vec![n],
+        _ => {
+            let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let mut v = vec![ocak_sysfs::physical_cores().unwrap_or(logical / 2).clamp(1, logical), logical];
+            v.dedup();
+            v
+        }
+    };
+    let mut best: Option<(f64, rayon::ThreadPool)> = None;
+    for n in threads {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("ocak-ffn-{i}"))
+            .build()
+            .ok()?;
+        // Best of several: the model file may still be on its way into the page cache.
+        let secs = (0..6)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                pool.install(|| {
+                    for (t, sh) in &mats {
+                        ocak_cpu::gemv::gemv(t.ty, sh.bytes(), &x[..t.n_cols()], &mut y[..t.n_rows()], t.n_cols(), t.n_rows());
+                    }
+                });
+                t0.elapsed().as_secs_f64()
+            })
+            .fold(f64::MAX, f64::min);
+        let rate = total as f64 / secs;
+        // Threads beyond the cores take time from everything else: only for a real gain.
+        if best.as_ref().is_none_or(|(r, _)| rate > r * 1.05) {
+            best = Some((rate, pool));
+        }
+    }
+    let (cpu, pool) = best?;
+    let src = &mats[0].1;
+    let n = src.buf.size().min(COPY_BYTES) & !3;
+    let dst = ctx.create_device_buffer(n).ok()?;
+    let mut secs = f64::MAX;
+    for _ in 0..4 {
+        let mut rec = ctx.try_begin().ok()?;
+        rec.copy_buf_region(&src.buf, 0, &dst, 0, n);
+        let t0 = std::time::Instant::now();
+        rec.finish_and_wait().ok()?;
+        secs = secs.min(t0.elapsed().as_secs_f64());
+    }
+    Some((
+        Rates {
+            cpu,
+            pcie: n as f64 / secs,
+        },
+        pool,
+    ))
+}
+
+/// An FFN matrix cut by neurons: the first ones in VRAM, then `pcie`, then `cpu` ones in host memory. Neurons are the rows
+/// of gate and up, and the columns of down, whose rows are cut at block boundaries.
+struct NeuronSplit {
+    vram: WeightBuf,
+    pcie: Option<WeightBuf>,
+    cpu: WeightBuf,
+    cpu_mem: ocak_vk::SharedBuffer,
+}
+
+fn upload_neuron_split(
+    ctx: &Arc<VkContext>,
+    g: &GgufFile,
+    ti: &TensorInfo,
+    sp: CpuSplit,
+    by_cols: bool,
+) -> Result<NeuronSplit, EngineError> {
+    let (pcie, cpu) = (sp.pcie, sp.host - sp.pcie);
+    let be = |e: ocak_vk::VkError| EngineError::Backend(e.to_string());
+    let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
+    let raw = g.tensor_data(ti);
+    let (k, m, rb) = (ti.n_cols(), ti.n_rows(), ti.row_bytes());
+    let n_ff = if by_cols { k } else { m };
+    let part = |r: std::ops::Range<usize>| -> std::borrow::Cow<[u8]> {
+        if by_cols {
+            let at = |n: usize| ti.ty.row_bytes(n).unwrap_or(0);
+            let mut v = Vec::with_capacity((at(r.end) - at(r.start)) * m);
+            for row in raw.chunks_exact(rb) {
+                v.extend_from_slice(&row[at(r.start)..at(r.end)]);
+            }
+            v.into()
+        } else {
+            raw[r.start * rb..r.end * rb].into()
+        }
+    };
+    let wb = |buf: Arc<Buffer>, n: usize| WeightBuf {
+        buf,
+        ty,
+        k: if by_cols { n } else { k } as u32,
+        m: if by_cols { m } else { n } as u32,
+        hadamard: false,
+        gdn_v_perm: false,
+    };
+    let host = |r: std::ops::Range<usize>| -> Result<ocak_vk::SharedBuffer, EngineError> {
+        let b = part(r);
+        let mut sh = ctx.create_shared_buffer(b.len() as u64).map_err(be)?;
+        sh.bytes_mut()[..b.len()].copy_from_slice(&b);
+        Ok(sh)
+    };
+    let (n0, n1) = (n_ff - cpu - pcie, n_ff - cpu);
+    let b = part(0..n0);
+    let dev = ctx.create_device_buffer(b.len() as u64).map_err(be)?;
+    ctx.upload_async(&dev, 0, &b).map_err(be)?;
+    let cpu_mem = host(n1..n_ff)?;
+    Ok(NeuronSplit {
+        vram: wb(Arc::new(dev), n0),
+        pcie: if pcie > 0 { Some(wb(host(n0..n1)?.buf, pcie)) } else { None },
+        cpu: wb(Arc::clone(&cpu_mem.buf), cpu),
+        cpu_mem,
+    })
+}
+
 struct VkLayer {
+    cpu_ffn: Option<CpuFfn>,
     attn_norm: Buffer,
     ffn_norm: Buffer,
     post_attn_norm: Option<Buffer>,
     post_ffw_norm: Option<Buffer>,
+    /// Two-stream routers (weight, bias) before the attention and before the FFN (`TwoStreams`).
+    routers: Option<[(Buffer, Buffer); 2]>,
     mixer: VkMixer,
     gate: WeightBuf,
     up: WeightBuf,
@@ -289,6 +517,7 @@ pub struct VkExec {
     /// Largest prefill chunk: PREFILL_BATCH when every layer matrix has a tiled matmul,
     /// otherwise SLOW_PREFILL_CHUNK (untiled formats run one matvec per token).
     prefill_chunk: usize,
+    pacer: crate::submit_pace::SubmitPacer,
     /// When set, hidden collection only downloads the last N rows of the prefill batch.
     hidden_tail: Option<usize>,
     /// Target layer indices whose residual-stream inputs (`inpL`) are captured for DFlash feature fusion.
@@ -297,6 +526,9 @@ pub struct VkExec {
     tap_buf: Option<Buffer>,
     /// Interleaved `[n_tokens, n_taps, n_embd]` features accumulated since the last `take_layer_taps`.
     tap_accum: Vec<f32>,
+    tap_steps: bool,
+    cpu_ffn_io: std::sync::Mutex<Option<CpuFfnIo>>,
+    o_host: Option<Buffer>,
     /// Maximum number of recent token rows kept in `tap_accum` (0 = unbounded).
     tap_max_rows: usize,
     layers: Vec<VkLayer>,
@@ -342,9 +574,18 @@ pub struct VkExec {
     /// for the grouped prefill matmuls.
     moe_stage: Option<[Buffer; 3]>,
     output: Option<WeightBuf>,
-    kv: Buffer,
-    /// Start (in u32 words) of each KV layer's region of the KV buffer; layers can differ in row size (Gemma 4).
-    kv_layer_off: Vec<u64>,
+    /// One KV buffer per KV layer (`kv_off` is always 0). Non-SWA layers start small on UMA and grow on demand.
+    kv: Vec<Buffer>,
+    /// u32 words per 16-token KV page for each KV layer.
+    kv_page_words: Vec<usize>,
+    /// True for sliding-window KV layers (fixed ring pool, never grown).
+    kv_is_swa: Vec<bool>,
+    /// Currently allocated page capacity for non-SWA KV layers.
+    kv_cap_pages: usize,
+    /// Maximum logical pages the KV pool may grow to.
+    kv_max_pages: usize,
+    /// True when `OCAK_KV_GTT` keeps KV buffers in host-visible GTT memory.
+    kv_gtt: bool,
     /// SWA ring pool (sliding-window layers use `swa.pt` instead of `pt_buf`).
     swa: Option<VkSwa>,
     pt_buf: Buffer,
@@ -354,6 +595,9 @@ pub struct VkExec {
     max_pages: usize,
     x: Buffer,
     xn: Buffer,
+    /// The two residual streams `[row][2][n_embd]` and the router's coefficients `[row][8]` (`TwoStreams`).
+    streams: Buffer,
+    stream_coef: Buffer,
     qg: Buffer,
     q: Buffer,
     q_gate: Buffer,
@@ -422,9 +666,8 @@ fn upload_weight(
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
     let buf = ctx
-        .create_device_buffer(raw.len() as u64)
+        .create_device_buffer_from_slice(raw)
         .map_err(|e| EngineError::Backend(e.to_string()))?;
-    ctx.upload_async(&buf, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
     let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
     let gdn_v_perm = hadamard && hdmd.is_some_and(|h| h.gdn_v_grouped && ti.name.contains(".ssm_out."));
     Ok(WeightBuf {
@@ -501,11 +744,8 @@ fn upload_weight_split_gate_up(
             ctx.create_gtt_buffer_from_slice(bytes)
                 .map_err(|e| EngineError::Backend(e.to_string()))?
         } else {
-            let b = ctx
-                .create_device_buffer(bytes.len() as u64)
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            ctx.upload(&b, 0, bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
-            b
+            ctx.create_device_buffer_from_slice(bytes)
+                .map_err(|e| EngineError::Backend(e.to_string()))?
         };
         Ok(WeightBuf {
             buf: Arc::new(buf),
@@ -527,11 +767,8 @@ fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo, gtt: bool
     let (buf, in_gtt) = if gtt {
         (ctx.create_gtt_buffer_from_slice(raw), true)
     } else {
-        match ctx.create_device_buffer(raw.len() as u64) {
-            Ok(b) => {
-                ctx.upload_async(&b, 0, raw).map_err(|e| EngineError::Backend(e.to_string()))?;
-                (Ok(b), false)
-            }
+        match ctx.create_device_buffer_from_slice(raw) {
+            Ok(b) => (Ok(b), false),
             Err(_) => (ctx.create_gtt_buffer_from_slice(raw), true),
         }
     };
@@ -595,6 +832,25 @@ fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, four: boo
     }
 }
 
+/// 4-bit block as `kv_write.comp` makes it: the largest value at -7 or -8, whichever leaves the smaller error with its
+/// least-squares scale.
+fn quant_q4_block(x: &[f32; 32]) -> (f32, [i32; 32]) {
+    let m = x.iter().fold(0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
+    let (mut best, mut out) = (0f32, (1e-20, [0i32; 32]));
+    if m.abs() > 1e-18 {
+        for top in [7f32, 8.0] {
+            let q = x.map(|v| (v * (-top / m)).round().clamp(-8.0, 7.0));
+            let xq: f32 = x.iter().zip(&q).map(|(a, b)| a * b).sum();
+            let qq: f32 = q.iter().map(|b| b * b).sum();
+            if qq > 0.0 && xq * xq > best * qq {
+                best = xq * xq / qq;
+                out = (xq / qq, q.map(|v| v as i32));
+            }
+        }
+    }
+    out
+}
+
 fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, four: bool, out: &mut [u32]) {
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
@@ -603,26 +859,19 @@ fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, four: bool, 
         for h in 0..n_kv_heads {
             for blk in 0..blocks {
                 let base = h * head_words + blk * 5;
-                let mut amax = 0f32;
-                for j in 0..32 {
+                let mut x = [0f32; 32];
+                for (j, x) in x.iter_mut().enumerate() {
                     let i = h * head_dim + blk * 32 + j;
                     if blk * 32 + j < head_dim && i < vals.len() {
-                        amax = amax.max(vals[i].abs());
+                        *x = vals[i];
                     }
                 }
-                let d = (amax / 7.0).max(1e-20);
+                let (d, q) = quant_q4_block(&x);
                 out[base + 4] = d.to_bits();
                 for wi in 0..4 {
                     let mut packed = 0u32;
                     for j in 0..8 {
-                        let e = blk * 32 + wi * 8 + j;
-                        let i = h * head_dim + e;
-                        let q = if e < head_dim && i < vals.len() {
-                            (vals[i] / d).round().clamp(-7.0, 7.0) as i32
-                        } else {
-                            0
-                        };
-                        packed |= ((q + 8) as u32) << (4 * j);
+                        packed |= ((q[wi * 8 + j] + 8) as u32) << (4 * j);
                     }
                     out[base + wi] = packed;
                 }
@@ -674,6 +923,12 @@ fn qk_norm_dims(c: &ModelConfig, n_heads: u32, head_dim: u32) -> (u32, u32) {
         (n_heads, head_dim)
     }
 }
+
+/// What `Recorder::two_streams` does, in this order.
+const STREAMS_MERGE: u32 = 1;
+const STREAMS_START: u32 = 2;
+const STREAMS_ROUTE: u32 = 4;
+const STREAMS_MEAN: u32 = 8;
 
 /// Pre-attention / pre-FFN norm: `out = rms_norm(x) * w`, or a plain copy for OLMo 2, whose sub-layers read the
 /// raw residual stream. `batch` consecutive rows of `n` floats.
@@ -728,11 +983,6 @@ impl VkExec {
         g.prefetch_background();
         let ctx = VkContext::new().map_err(|e| EngineError::Backend(e.to_string()))?;
         let moe_fits_512 = cfg.moe.is_some() && moe_gtt_layers == 0 && g.file_len().saturating_add(2048 << 20) <= ctx.vram_bytes();
-        let pb = if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 {
-            PREFILL_BATCH
-        } else {
-            PREFILL_BATCH_TIGHT
-        };
         let mk = |elems: usize| -> Result<Buffer, EngineError> {
             ctx.create_device_buffer((elems.max(4) * 4) as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
@@ -744,10 +994,12 @@ impl VkExec {
         } else {
             ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
         };
+        let uma = crate::gpu_mem::is_uma(&ctx);
         // Qwen3-MoE / Gemma 4 MoE with host-resident experts: keep fewer layers fully resident and give the others a VRAM expert
-        // cache (same total VRAM), see `expert_cache`.
+        // cache (same total VRAM), see `expert_cache`. On UMA (APU / integrated GPU), VRAM and GTT are the same
+        // physical system RAM, so caching or staging GTT experts into "VRAM" only wastes RAM and bandwidth.
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
-            (Some(m), _) if moe_gtt_layers > 0 => crate::expert_cache::plan(
+            (Some(m), _) if moe_gtt_layers > 0 && !uma => crate::expert_cache::plan(
                 true,
                 crate::expert_cache::TARGET_QWEN3_GEMMA4,
                 cfg.n_layer,
@@ -766,7 +1018,7 @@ impl VkExec {
             );
         }
         let moe_gtt_layers = cfg.n_layer - resident_layers;
-        let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() {
+        let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() && !uma {
             let mx = |name: &str| {
                 (0..cfg.n_layer)
                     .filter_map(|i| g.tensor(&format!("blk.{i}.{name}")))
@@ -808,142 +1060,135 @@ impl VkExec {
         // memory instead of taking 400-550 MiB of VRAM; so does Gemma 4's per-layer token table (1.5-1.8 GiB on
         // E2B / E4B, ~7 KB read per token). `OCAK_EMBD_VRAM=1` keeps both on the device.
         let embd_ti = req_tensor(&g, "token_embd.weight")?;
-        let host_table = |ti: &TensorInfo| std::env::var("OCAK_EMBD_VRAM").is_err() && ti.n_bytes >= (64 << 20);
-        let embd_gtt = !cfg.tied_output && host_table(embd_ti);
-        let ple_gtt = g.tensor("per_layer_token_embd.weight").is_some_and(host_table);
+        let embd_gtt = crate::fit::table_in_host(&cfg, embd_ti);
+        let ple_gtt = g
+            .tensor("per_layer_token_embd.weight")
+            .is_some_and(|t| crate::fit::table_in_host(&cfg, t));
+        let mut cpu_split = None;
+        let mut cpu_pool = None;
         let first_gtt_layer = if cfg.moe.is_some() {
             cfg.n_layer
         } else {
-            let layer_bytes = |i: usize| -> u64 {
-                g.tensors
-                    .iter()
-                    .filter(|t| {
-                        t.name
-                            .strip_prefix("blk.")
-                            .and_then(|r| r.split_once('.'))
-                            .is_some_and(|(n, _)| n.parse::<usize>() == Ok(i))
-                    })
-                    .map(|t| t.n_bytes)
-                    .sum()
-            };
-            // Gathered-only tables placed in host memory (below) take no VRAM.
-            let fixed: u64 = g
-                .tensors
-                .iter()
-                .filter(|t| !t.name.starts_with("blk."))
-                .filter(|t| !(t.name == "token_embd.weight" && embd_gtt) && !(t.name == "per_layer_token_embd.weight" && ple_gtt))
-                .map(|t| t.n_bytes)
-                .sum();
-            // VRAM kept free for the KV cache (sized exactly, as it is allocated below), activations and driver
-            // overhead: the KV pool plus 1 GiB (a fixed 2.5 GiB pushed a 10.1 GiB model off a 12 GB card even with
-            // a small context, where the real need beyond the weights was about 0.55 GiB in total).
-            // `OCAK_VRAM_RESERVE_MB` overrides the whole reserve.
-            let kv_estimate: u64 = if std::env::var("OCAK_KV_GTT").is_ok() {
-                0
+            let need = crate::fit::DenseLayout::new(&g, &cfg, swa_plan.as_ref(), n_pages);
+            let discrete_reserve = need.reserve();
+            // On an APU / integrated GPU, weights and KV share system RAM: reserve the KV cache + 512 MiB (at least
+            // 768 MiB) so weights do not crowd out the KV cache or the desktop compositor.
+            let uma_reserve = if std::env::var("OCAK_VRAM_RESERVE_MB").is_ok_and(|v| v.parse::<u64>().is_ok()) {
+                discrete_reserve
             } else {
-                cfg.kv_layer_dims()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (nkv, hd))| {
-                        let pages = match &swa_plan {
-                            Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
-                            _ => n_pages,
-                        };
-                        (pages * ocak_vk::kv_page_words(nkv, hd)) as u64 * 4
-                    })
-                    .sum()
+                discrete_reserve.max(768u64 << 20)
             };
-            let discrete_reserve = std::env::var("OCAK_VRAM_RESERVE_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .map_or(kv_estimate + (512u64 << 20), |mb| mb << 20);
             let (free, reserve) = match crate::gpu_mem::amd_telemetry(&ctx) {
                 // On an APU, RADV splits unified memory into a DEVICE_LOCAL heap (ctx.vram_bytes()) and a smaller
                 // non-device-local heap. Cap device-local weight placement by both the Vulkan DEVICE_LOCAL heap
                 // (minus already-used carve-out) and effective free RAM.
                 Some(t) if t.is_apu() => (
                     ctx.vram_bytes().saturating_sub(t.vram_used_bytes).min(t.effective_free_bytes()),
-                    768u64 << 20,
+                    uma_reserve,
                 ),
                 Some(t) => (t.vram_total_bytes.saturating_sub(t.vram_used_bytes), discrete_reserve),
                 // Other GPUs: the driver's memory budget (system RAM on an integrated GPU).
                 None => match crate::gpu_mem::free_vram(&ctx) {
-                    Some(f) if ctx.is_integrated() => (f, 768u64 << 20),
+                    Some(f) if ctx.is_integrated() => (f, uma_reserve),
                     Some(f) => (f, discrete_reserve),
                     None => (u64::MAX, discrete_reserve),
                 },
             };
-            let mut left = free.saturating_sub(fixed).saturating_sub(reserve);
-            let mut first = cfg.n_layer;
-            for i in 0..cfg.n_layer_phys {
-                let lb = layer_bytes(i);
-                if lb > left {
-                    first = i;
-                    break;
+            let mut first = need.first_host_layer(free, reserve);
+            // Rather than leaving whole layers in host memory, let the CPU compute a part of every FFN when that is faster.
+            // `OCAK_CPU_FFN=0` never does, `1` does whenever it is possible.
+            let choice = std::env::var("OCAK_CPU_FFN").ok();
+            let force = choice.as_deref().is_some_and(|v| v != "0");
+            let may = choice.as_deref() != Some("0") && !crate::gpu_mem::is_uma(&ctx) && crate::fit::cpu_split_ok(&g, &cfg);
+            #[cfg(test)]
+            let given = TEST_CPU_SPLIT.get();
+            #[cfg(not(test))]
+            let given: Option<CpuSplit> = None;
+            if given.is_some() || (first < cfg.n_layer && may) {
+                if let Some((rates, pool)) = measure_rates(&ctx, &g) {
+                    if let Some(sp) = given.or_else(|| need.cpu_split(free, reserve, cfg.n_ff, rates, force)) {
+                        eprintln!(
+                            "ocak: weights exceed free VRAM: the CPU helps with every layer ({} of {} FFN neurons, {} more over PCIe; \
+                             CPU {:.0} GB/s, PCIe {:.0} GB/s)",
+                            sp.host - sp.pcie,
+                            cfg.n_ff,
+                            sp.pcie,
+                            rates.cpu / 1e9,
+                            rates.pcie / 1e9
+                        );
+                        first = cfg.n_layer;
+                        cpu_split = Some(sp);
+                        cpu_pool = Some(pool);
+                    }
                 }
-                left -= lb;
             }
+            let hint = first < cfg.n_layer || cpu_split.is_some();
             if first < cfg.n_layer {
-                eprintln!("ocak: weights exceed free VRAM: layers {first}.. stay in host memory (slower)");
+                eprintln!(
+                    "ocak: weights exceed free VRAM: layers {first}.. ({} of {}) stay in host memory (slower)",
+                    cfg.n_layer_phys - first,
+                    cfg.n_layer_phys
+                );
+            }
+            if hint {
+                if let Some(s) = ocak_gguf::shrink::shrunk_header(&g) {
+                    let small = crate::fit::DenseLayout::new(&s, &cfg, swa_plan.as_ref(), n_pages);
+                    if small.first_host_layer(free, reserve) == cfg.n_layer {
+                        eprintln!(
+                            "ocak: a 3-bit copy would fit in VRAM, for some loss of quality: ocak shrink {}",
+                            g.path.display()
+                        );
+                    }
+                }
             }
             first
         };
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
-            if i >= cfg.n_layer_phys {
-                let phys_i = i % cfg.n_layer_phys;
-                let phys = &layers[phys_i];
-                let p = |s: &str| format!("blk.{phys_i}.{s}");
-                let LayerKind::FullAttn { kv_layer_idx, .. } = kind else {
-                    return Err(EngineError::Unsupported("looped non-attention layer".into()));
+            let src = cfg.layer_src[i];
+            let routers = if cfg.two_streams(i).is_some() {
+                let r = |s: &str| -> Result<_, EngineError> {
+                    let (w, b) = (format!("blk.{src}.{s}.weight"), format!("blk.{src}.{s}.bias"));
+                    let rows = if cfg.mhc.as_ref().is_some_and(|m| m.fixed_identity) { 4 } else { 8 };
+                    if req_tensor(&g, &w)?.n_elems() != (rows * 2 * cfg.n_embd) as u64 || req_tensor(&g, &b)?.n_elems() != rows as u64 {
+                        return Err(EngineError::Unsupported(format!("{w} has the wrong size")));
+                    }
+                    Ok((upload_f32(&ctx, &g, &w)?, upload_f32(&ctx, &g, &b)?))
                 };
-                let VkMixer::FullAttn {
-                    wq,
-                    wk,
-                    wv,
-                    wo,
-                    bq,
-                    bk,
-                    bv,
-                    q_norm,
-                    k_norm,
-                    gated_q,
-                    n_head_kv,
-                    head_dim,
-                    n_head,
-                    n_rot,
-                    writes_kv,
-                    sliding_window,
-                    rope_base,
-                    use_rope_factors,
-                    head_gate_w,
-                    attn_gate_w,
-                    ..
-                } = &phys.mixer
-                else {
-                    return Err(EngineError::Unsupported("looped non-attention mixer".into()));
-                };
-                layers.push(VkLayer {
-                    attn_norm: if cfg.pre_norms {
-                        upload_f32(&ctx, &g, &p("attn_norm.weight"))?
-                    } else {
-                        mk(1)?
-                    },
-                    ffn_norm: if cfg.pre_norms {
-                        upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?
-                    } else {
-                        mk(1)?
-                    },
-                    post_attn_norm: if cfg.has_post_norms {
-                        Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
-                    } else {
-                        None
-                    },
-                    post_ffw_norm: if cfg.has_post_norms {
-                        Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?)
-                    } else {
-                        None
-                    },
-                    mixer: VkMixer::FullAttn {
+                Some([r("hc_attn_fn")?, r("hc_ffn_fn")?])
+            } else {
+                None
+            };
+            if src != i {
+                // A later visit of a looped layer: the same weights, its own KV cache or recurrent state.
+                let phys: &VkLayer = &layers[src];
+                let p = |s: &str| format!("blk.{src}.{s}");
+                let mixer = match (kind, &phys.mixer) {
+                    (
+                        LayerKind::FullAttn { kv_layer_idx, .. },
+                        VkMixer::FullAttn {
+                            wq,
+                            wk,
+                            wv,
+                            wo,
+                            bq,
+                            bk,
+                            bv,
+                            q_norm,
+                            k_norm,
+                            gated_q,
+                            n_head_kv,
+                            head_dim,
+                            n_head,
+                            n_rot,
+                            writes_kv,
+                            sliding_window,
+                            rope_base,
+                            use_rope_factors,
+                            head_gate_w,
+                            attn_gate_w,
+                            ..
+                        },
+                    ) => VkMixer::FullAttn {
                         wq: wq.clone(),
                         wk: wk.clone(),
                         wv: wv.clone(),
@@ -988,6 +1233,76 @@ impl VkExec {
                         head_gate_w: head_gate_w.clone(),
                         attn_gate_w: attn_gate_w.clone(),
                     },
+                    (
+                        LayerKind::DeltaNet { .. },
+                        VkMixer::DeltaNet {
+                            wqkv,
+                            wgate,
+                            walpha,
+                            wbeta,
+                            wout,
+                            conv_state,
+                            ssm_state,
+                            n_k_heads,
+                            n_v_heads,
+                            state_dim,
+                            k_conv,
+                            conv_ch,
+                            ..
+                        },
+                    ) => {
+                        let state = |like: &Buffer| -> Result<Buffer, EngineError> {
+                            let b = ctx
+                                .create_device_buffer(like.size())
+                                .map_err(|e| EngineError::Backend(e.to_string()))?;
+                            ctx.zero_buffer(&b).map_err(|e| EngineError::Backend(e.to_string()))?;
+                            Ok(b)
+                        };
+                        VkMixer::DeltaNet {
+                            wqkv: wqkv.clone(),
+                            wgate: wgate.clone(),
+                            walpha: walpha.clone(),
+                            wbeta: wbeta.clone(),
+                            wout: wout.clone(),
+                            conv_w: upload_f32(&ctx, &g, &p("ssm_conv1d.weight"))?,
+                            dt_bias: upload_f32(&ctx, &g, &p("ssm_dt.bias"))?,
+                            ssm_a: upload_f32(&ctx, &g, &p("ssm_a"))?,
+                            ssm_norm: upload_f32(&ctx, &g, &p("ssm_norm.weight"))?,
+                            conv_state: state(conv_state)?,
+                            ssm_state: state(ssm_state)?,
+                            n_k_heads: *n_k_heads,
+                            n_v_heads: *n_v_heads,
+                            state_dim: *state_dim,
+                            k_conv: *k_conv,
+                            conv_ch: *conv_ch,
+                        }
+                    }
+                    _ => return Err(EngineError::Unsupported("looped layer kind".into())),
+                };
+                layers.push(VkLayer {
+                    cpu_ffn: None,
+                    attn_norm: if cfg.pre_norms {
+                        upload_f32(&ctx, &g, &p("attn_norm.weight"))?
+                    } else {
+                        mk(1)?
+                    },
+                    ffn_norm: if cfg.pre_norms {
+                        upload_f32(&ctx, &g, &p(&cfg.ffn_norm_suffix))?
+                    } else {
+                        mk(1)?
+                    },
+                    post_attn_norm: if cfg.has_post_norms {
+                        Some(upload_f32(&ctx, &g, &p("post_attention_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    post_ffw_norm: if cfg.has_post_norms {
+                        Some(upload_f32(&ctx, &g, &p("post_ffw_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                    routers,
+                    mixer,
                     gate: phys.gate.clone(),
                     up: phys.up.clone(),
                     down: phys.down.clone(),
@@ -999,6 +1314,7 @@ impl VkExec {
             }
             let p = |s: &str| format!("blk.{i}.{s}");
             let layer_gtt = i >= first_gtt_layer;
+            let mut cpu_ffn = None;
             let mixer = match kind {
                 LayerKind::FullAttn {
                     n_head_kv,
@@ -1043,7 +1359,10 @@ impl VkExec {
                         bk: b("attn_k.bias")?,
                         bv: b("attn_v.bias")?,
                         bo: b("attn_output.bias")?,
-                        attn_sinks: b("attn_sinks.weight")?,
+                        attn_sinks: g
+                            .tensor(&p("attn_sinks.weight"))
+                            .map(|_| upload_f32(&ctx, &g, &p("attn_sinks.weight")))
+                            .transpose()?,
                         q_norm: if qk_norm {
                             // A non-default attention scale is folded into the query norm (see `ModelConfig::attn_scale`).
                             let mult = cfg.attn_scale.map_or(1.0, |sc| sc * (head_dim as f32).sqrt());
@@ -1252,6 +1571,25 @@ impl VkExec {
                         },
                     }),
                 )
+            } else if let Some(sp) = cpu_split {
+                let part = |n: &str, by_cols: bool| -> Result<_, EngineError> {
+                    let ti = req_tensor(&g, &p(n))?;
+                    Ok((upload_neuron_split(&ctx, &g, ti, sp, by_cols)?, ti.ty))
+                };
+                let (gs, gt) = part("ffn_gate.weight", false)?;
+                let (us, ut) = part("ffn_up.weight", false)?;
+                let (ds, dt) = part("ffn_down.weight", true)?;
+                cpu_ffn = Some(CpuFfn {
+                    neurons: sp.host - sp.pcie,
+                    w: [gs.cpu_mem, us.cpu_mem, ds.cpu_mem],
+                    ty: [gt, ut, dt],
+                    gpu: [gs.cpu, us.cpu, ds.cpu],
+                    pcie: match (gs.pcie, us.pcie, ds.pcie) {
+                        (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+                        _ => None,
+                    },
+                });
+                (gs.vram, us.vram, ds.vram, None)
             } else if let Some(gt) = g.tensor(&p("ffn_gate.weight")) {
                 (
                     upload_weight_p(&ctx, &g, layer_gtt, gt, hdmd)?,
@@ -1269,6 +1607,8 @@ impl VkExec {
                 )
             };
             layers.push(VkLayer {
+                routers,
+                cpu_ffn,
                 // OLMo 2 has no pre-norms: placeholder buffers keep the layer struct uniform.
                 attn_norm: if cfg.pre_norms {
                     upload_f32(&ctx, &g, &p("attn_norm.weight"))?
@@ -1333,42 +1673,84 @@ impl VkExec {
         } else {
             mk(cfg.head_dim / 2)?
         };
-        let head_gate_buf = mk(pb * cfg.n_head)?;
         let output = if cfg.tied_output {
             None
         } else {
             Some(upload_weight(&ctx, &g, req_tensor(&g, "output.weight")?, hdmd)?)
         };
 
-        // Q8 packed KV cache: 9 u32 per 32 values (8 x 4 int8 + 1 f32 scale), ~1.78x the context
-        // of the previous packed-FP16 layout for the same VRAM budget.
-        // Each layer's region is sized by its own geometry (Gemma 4: 8 x 256 sliding-window layers next to
-        // 1 x 512 global ones), not by the largest layer's.
-        let mut kv_layer_off: Vec<u64> = Vec::with_capacity(cfg.n_kv_layers + 1);
-        let mut kv_words = 0u64;
-        for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
-            kv_layer_off.push(kv_words);
-            // Sliding-window layers hold only a ring of pages per lease, not a page per logical page.
-            let pages = match &swa_plan {
-                Some(p) if p.layer_swa.get(i).copied().unwrap_or(false) => p.pool_pages(),
-                _ => n_pages,
-            };
-            kv_words += (pages * ocak_vk::kv_page_words(nkv, hd)) as u64;
-        }
-        // OCAK_KV_GTT=1 keeps the whole paged KV cache in host-visible GTT memory. Attention reads
-        // it over PCIe, but context is then limited by system RAM instead of VRAM.
-        let kv_bytes = kv_words * 4;
-        let kv = if std::env::var("OCAK_KV_GTT").is_ok() {
-            ctx.create_gtt_buffer(kv_bytes).map_err(|e| EngineError::Backend(e.to_string()))?
-        } else {
-            mk(kv_words as usize)?
+        // Per-layer paged KV cache: one buffer per KV layer (`kv_off = 0`).
+        // On UMA (APU / integrated GPU), start with a 256-page (4096-token) pool and grow on demand
+        // (unless `OCAK_KV_GROW=0`) so normal chats don't reserve 1.4-2.6 GiB upfront.
+        let kv_gtt = std::env::var("OCAK_KV_GTT").is_ok();
+        let kv_grow = match std::env::var("OCAK_KV_GROW").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => uma,
         };
+        let kv_cap_pages = if kv_grow { n_pages.min(256).max(64.min(n_pages)) } else { n_pages };
+        let mut kv: Vec<Buffer> = Vec::with_capacity(cfg.n_kv_layers);
+        let mut kv_page_words: Vec<usize> = Vec::with_capacity(cfg.n_kv_layers);
+        let mut kv_is_swa: Vec<bool> = Vec::with_capacity(cfg.n_kv_layers);
+        let mut init_kv_bytes = 0u64;
+        for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
+            let pw = ocak_vk::kv_page_words(nkv, hd);
+            let is_swa = swa_plan.as_ref().is_some_and(|p| p.layer_swa.get(i).copied().unwrap_or(false));
+            let pages = if is_swa {
+                swa_plan.as_ref().map_or(kv_cap_pages, |p| p.pool_pages())
+            } else {
+                kv_cap_pages
+            };
+            let bytes = ((pages * pw) as u64 * 4).max(16);
+            let buf = if kv_gtt {
+                ctx.create_gtt_buffer(bytes).map_err(|e| EngineError::Backend(e.to_string()))?
+            } else {
+                ctx.create_device_buffer(bytes).map_err(|e| EngineError::Backend(e.to_string()))?
+            };
+            init_kv_bytes += bytes;
+            kv.push(buf);
+            kv_page_words.push(pw);
+            kv_is_swa.push(is_swa);
+        }
+        if kv_grow && kv_cap_pages < n_pages {
+            eprintln!(
+                "ocak: growable KV pool: {} tokens ({} MiB) initially, grows up to {} tokens",
+                kv_cap_pages * 16,
+                init_kv_bytes >> 20,
+                n_pages * 16
+            );
+        }
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
-        let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
         let moe_dims = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
         let scratch_ff = cfg.moe.map_or(cfg.n_ff, |m| m.scratch_ff(cfg.n_ff));
+        // Everything large is allocated by now, so the free VRAM is what the batch buffers below can use.
+        let pb = match crate::gpu_mem::free_vram(&ctx) {
+            Some(free) if cfg.moe.is_some() => {
+                let row_floats = (7 + cfg.n_deepstack.max(1)) * cfg.n_embd
+                    + 5 * qd
+                    + 2 * cfg.kv_dim()
+                    + 3 * scratch_ff
+                    + moe_dims.1 * moe_dims.2
+                    + 2 * (moe_dims.0 + moe_dims.1)
+                    + 3 * cfg.per_layer_dim * cfg.n_layer
+                    + 2 * max_conv_ch
+                    + 3 * max_v_dim
+                    + 2 * max_v_heads;
+                let pb = moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk));
+                // An integrated GPU copies no experts, and is slow enough for one layer over 2048 rows to take seconds.
+                if crate::gpu_mem::is_uma(&ctx) {
+                    pb.min(PREFILL_BATCH)
+                } else {
+                    pb
+                }
+            }
+            _ if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 => PREFILL_BATCH,
+            _ => PREFILL_BATCH_TIGHT,
+        };
+        let head_gate_buf = mk(pb * cfg.n_head)?;
+        let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         // Gemma 4 per-layer embeddings: the model projection is split per layer (256 rows each) so every layer's
         // `[tok][256]` slice comes out of its own matmul.
         let (ple_tok, ple_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
@@ -1422,6 +1804,33 @@ impl VkExec {
             .create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let stats_every = std::env::var("OCAK_EXPERT_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cpu_ffn_io = std::sync::Mutex::new(if let (Some(sp), Some(pool)) = (cpu_split, cpu_pool) {
+            let mk = |n: usize| ctx.create_shared_buffer(n as u64).map_err(|e| EngineError::Backend(e.to_string()));
+            let mut xn = mk(cfg.n_embd * 4 + 4)?;
+            xn.bytes_mut().fill(0);
+            Some(CpuFfnIo {
+                xn,
+                o: mk(cfg.n_embd * 4)?,
+                seq: 0,
+                due: None,
+                gate: vec![0.0; sp.host - sp.pcie],
+                up: vec![0.0; sp.host - sp.pcie],
+                act: vec![0.0; sp.host - sp.pcie],
+                pool,
+            })
+        } else {
+            None
+        });
+        // Result of the host-memory neurons when the GPU computes them (prompts).
+        let o_host = cpu_split
+            .is_some()
+            .then(|| ctx.create_device_buffer((pb * cfg.n_embd * 4) as u64))
+            .transpose()
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        if uma {
+            ctx.upload_flush();
+            g.unmap_pages();
+        }
         Ok(Self {
             stats_every,
             stats_tokens: 0,
@@ -1429,14 +1838,22 @@ impl VkExec {
             cache_slot_ids,
             cache_misses,
             prefill_chunk,
+            pacer: crate::submit_pace::SubmitPacer::for_device(LAYERS_PER_SUBMIT, ctx.is_amd_apu()),
             prefill_max: pb,
             hidden_tail: None,
             tap_layers: Vec::new(),
             tap_buf: None,
             tap_accum: Vec::new(),
+            tap_steps: false,
+            cpu_ffn_io,
+            o_host,
             tap_max_rows: 0,
             kv,
-            kv_layer_off,
+            kv_page_words,
+            kv_is_swa,
+            kv_cap_pages,
+            kv_max_pages: n_pages,
+            kv_gtt,
             swa: match swa_plan {
                 Some(plan) => Some(VkSwa {
                     plan,
@@ -1451,6 +1868,8 @@ impl VkExec {
             max_pages: (n_pages * 8).max(64),
             x: mk(pb * cfg.n_embd)?,
             xn: mk(pb * cfg.n_embd)?,
+            streams: mk(if cfg.mhc.is_some() { pb * 2 * cfg.n_embd } else { 1 })?,
+            stream_coef: mk(if cfg.mhc.is_some() { pb * 8 } else { 1 })?,
             qg: mk(pb * 2 * qd)?,
             q: mk(pb * qd)?,
             q_gate: mk(pb * qd)?,
@@ -1588,7 +2007,8 @@ impl Executor for VkExec {
             .clamp(1, self.prefill_max);
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + chunk_max).min(tokens.len())];
+            let rows = self.pacer.rows(chunk_max, pos0 + offset);
+            let chunk = &tokens[offset..(offset + rows).min(tokens.len())];
             let is_last_chunk = offset + chunk.len() == tokens.len();
             let chunk_out = Out {
                 logits: is_last_chunk && out.logits,
@@ -1640,7 +2060,8 @@ impl Executor for VkExec {
         let mut hiddens = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + chunk_max).min(tokens.len())];
+            let rows = self.pacer.rows(chunk_max, pos0 + offset);
+            let chunk = &tokens[offset..(offset + rows).min(tokens.len())];
             let chunk_end = offset + chunk.len();
             let is_last_chunk = chunk_end == tokens.len();
             let chunk_out = Out {
@@ -1741,7 +2162,7 @@ impl Executor for VkExec {
         rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
-        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
+        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All)?;
         for t in 0..n as u64 {
             rec.rms_norm(
                 &self.x,
@@ -1792,7 +2213,7 @@ impl Executor for VkExec {
         rec.set_attn_softcap(self.cfg.attn_softcap);
         rec.set_attn_vis_end(self.image_vis_end);
         rec.set_defer_barriers(true);
-        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All);
+        self.record_batch_layers(&mut rec, tokens, pos0, true, 0..self.layers.len(), LastFfn::All)?;
         for t in 0..n as u64 {
             rec.rms_norm(
                 &self.x,
@@ -1878,10 +2299,8 @@ impl Executor for VkExec {
         for l in &self.layers {
             match &l.mixer {
                 VkMixer::ShortConv { state, .. } => {
-                    if k != 0 {
-                        return Err(EngineError::Unsupported("short-conv rollback beyond token 0".into()));
-                    }
-                    rec.copy_buf_bytes(&snaps[idx].0, state, state.size());
+                    let cs = state.size();
+                    rec.copy_buf_region(&snaps[idx].0, k as u64 * cs, state, 0, cs);
                     idx += 1;
                 }
                 VkMixer::DeltaNet { conv_state, ssm_state, .. } => {
@@ -1898,12 +2317,13 @@ impl Executor for VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
-        // ShortConv layers keep a single rollback snapshot, and only the Vulkan 2-token verify takes it.
-        if self
-            .cfg
-            .layer_kinds
-            .iter()
-            .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
+        // Prompt lookup on ShortConv models drafts one token at a time; only a DFlash drafter asks for more.
+        if crate::exec::max_verify_override().is_none()
+            && self
+                .cfg
+                .layer_kinds
+                .iter()
+                .any(|k| matches!(k, crate::config::LayerKind::ShortConv { .. }))
         {
             1
         } else {
@@ -2084,6 +2504,10 @@ impl Executor for VkExec {
     fn mtp_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32)> {
         let w = self.output.as_ref().unwrap_or(&self.embd);
         Some((Arc::clone(&self.ctx), Arc::clone(&w.buf), w.ty, w.k, w.m))
+    }
+
+    fn set_tap_steps(&mut self, on: bool) {
+        self.tap_steps = on;
     }
 
     fn dflash_gpu_shared(&self) -> Option<(Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32)> {
@@ -2386,15 +2810,15 @@ impl Executor for VkExec {
                     );
                 }
                 rec.barrier();
-                let kv_off = self.kv_layer_off[*kv_layer_idx];
+                let kv_buf = &self.kv[*kv_layer_idx];
                 for (b, s) in slots.iter().enumerate() {
                     rec.kv_write(
                         &self.k,
                         (b * kv_dim) as u64,
                         &self.v,
                         (b * kv_dim) as u64,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         pt_offs[b],
                         s.pos as u32,
@@ -2408,8 +2832,8 @@ impl Executor for VkExec {
                     rec.attention_swa(
                         &self.q,
                         (b * qd as usize) as u64,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         pt_offs[b],
                         &self.attn,
@@ -2433,7 +2857,7 @@ impl Executor for VkExec {
                     true,
                 );
             }
-            self.record_layer_tail(&mut rec, li, slots.len(), true, None, LastLayer::Norm(&self.xn));
+            self.record_layer_tail(&mut rec, li, slots.len(), true, None, LastLayer::Norm(&self.xn))?;
         }
 
         // Output logits for all B slots using cached multi-slot buffer (zero per-step VRAM allocs)
@@ -2589,10 +3013,14 @@ impl Executor for VkExec {
         let nkv = kv_dim / self.cfg.head_dim;
         let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
         let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
-        let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
+        if !self.kv_is_swa[layer] && (page as usize) >= self.kv_cap_pages {
+            out.fill(0.0);
+            return Ok(());
+        }
+        let off_words = page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         self.ctx
-            .download(&self.kv, off_words * 4, bytemuck::cast_slice_mut(&mut words))
+            .download(&self.kv[layer], off_words * 4, bytemuck::cast_slice_mut(&mut words))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let hd = self.cfg.head_dim;
         let nkv = self.cfg.n_head_kv;
@@ -2614,10 +3042,13 @@ impl Executor for VkExec {
     }
 
     fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
+        if !self.kv_is_swa[layer] {
+            self.ensure_kv_cap(page as usize + 1)?;
+        }
         let nkv = kv_dim / self.cfg.head_dim;
         let (rowk, rowv) = ocak_vk::kv_row_words(nkv, self.cfg.head_dim);
         let words_per_page = ocak_vk::kv_page_words(nkv, self.cfg.head_dim);
-        let off_words = self.kv_layer_off[layer] + page as u64 * words_per_page as u64;
+        let off_words = page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         let hd = self.cfg.head_dim;
         let nkv = self.cfg.n_head_kv;
@@ -2636,7 +3067,7 @@ impl Executor for VkExec {
             }
         }
         self.ctx
-            .upload(&self.kv, off_words * 4, bytemuck::cast_slice(&words))
+            .upload(&self.kv[layer], off_words * 4, bytemuck::cast_slice(&words))
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
@@ -2702,6 +3133,17 @@ impl VkExec {
             100.0 * misses as f64 / (hits + misses).max(1) as f64,
             per_layer.join(" ")
         );
+    }
+
+    /// Smallest batch that runs a MoE layer's grouped kernels. With experts in host memory it is the same for the layers
+    /// in VRAM: the grouped and the per-token kernels round differently, and how many layers fit VRAM depends on what else
+    /// uses the card, so the same short prompt would get different greedy answers from one start to the next.
+    fn moe_grouped_min(&self) -> u32 {
+        if self.layers.iter().any(|l| l.moe.as_ref().is_some_and(|m| m.in_gtt)) {
+            32
+        } else {
+            8
+        }
     }
 
     /// Routed-experts FFN of one layer: `o = sum_i w_i * down_i(swiglu(gate_i(xn), up_i(xn)))` for the `n_used`
@@ -2776,7 +3218,7 @@ impl VkExec {
         // Grouped (expert-sorted) matmuls pay off for prefill-sized batches; small batches (decode, speculative
         // verify, a few slots) read just the selected experts per token. Host-resident experts must first be copied
         // to VRAM wholesale, which only amortizes over a large batch.
-        let grouped = batch >= if moe.in_gtt { 32 } else { 8 }
+        let grouped = batch >= self.moe_grouped_min()
             && ocak_vk::has_tiled_qmm(vg.ty)
             && ocak_vk::has_tiled_qmm(vu.ty)
             && ocak_vk::has_tiled_qmm(vd.ty)
@@ -2784,7 +3226,7 @@ impl VkExec {
             && vd.k.is_multiple_of(32);
         // Host-resident experts: one DMA copy per tensor into VRAM so the grouped matmuls read each expert once.
         let staged = match &self.moe_stage {
-            Some(st) if grouped && moe.in_gtt => {
+            Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, STAGE_MIN_ROWS, &[vg.ty, vu.ty, vd.ty]) => {
                 rec.copy_buf_bytes(&vg.buf, &st[0], moe.g_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vu.buf, &st[1], moe.u_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vd.buf, &st[2], moe.d_slice * n_exp as u64);
@@ -3121,7 +3563,7 @@ impl VkExec {
             rec.qmm(l.up.ty, &l.up.buf, 0, &self.xn, 0, &self.up, 0, l.up.k, l.up.m, batch);
         }
         rec.barrier();
-        rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
+        rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m, false);
         rec.barrier();
         if batch == 1 {
             rec.qmv(l.down.ty, &l.down.buf, 0, &self.act, 0, &self.o, 0, l.down.k, l.down.m);
@@ -3173,13 +3615,13 @@ impl VkExec {
         );
         rec.barrier();
         let (vgu, vd) = (&g4.exp_gu, &g4.exp_down);
-        let grouped = batch >= if moe.in_gtt { 32 } else { 8 }
+        let grouped = batch >= self.moe_grouped_min()
             && ocak_vk::has_tiled_qmm(vgu.ty)
             && ocak_vk::has_tiled_qmm(vd.ty)
             && vgu.k.is_multiple_of(32)
             && vd.k.is_multiple_of(32);
         let staged = match &self.moe_stage {
-            Some(st) if grouped && moe.in_gtt => {
+            Some(st) if grouped && moe.in_gtt && copy_experts_first(&self.ctx, batch, STAGE_MIN_ROWS, &[vgu.ty, vd.ty]) => {
                 rec.copy_buf_bytes(&vgu.buf, &st[0], g4.gu_slice * n_exp as u64);
                 rec.copy_buf_bytes(&vd.buf, &st[1], g4.d_slice * n_exp as u64);
                 Some(st)
@@ -3427,21 +3869,132 @@ impl VkExec {
 
     /// Dense (non-MoE) FFN of layer `l` over `batch` rows of `self.xn`, result in `self.o`.
     fn record_dense_ffn(&self, rec: &mut Recorder<'_>, l: &VkLayer, batch: u32, multi: bool) {
+        self.record_ffn(rec, [&l.gate, &l.up, &l.down], &self.o, batch, multi);
+        self.record_host_neurons(rec, l, batch, multi);
+    }
+
+    /// Adds the neurons in host memory (`CpuFfn`), computed by the GPU, to `self.o`.
+    fn record_host_neurons(&self, rec: &mut Recorder<'_>, l: &VkLayer, batch: u32, multi: bool) {
+        if let (Some(f), Some(o)) = (&l.cpu_ffn, &self.o_host) {
+            for [g, u, d] in std::iter::once(&f.gpu).chain(&f.pcie) {
+                self.record_ffn(rec, [g, u, d], o, batch, multi);
+                rec.add(&self.o, 0, o, 0, batch * self.cfg.n_embd as u32);
+                rec.barrier();
+            }
+        }
+    }
+
+    fn record_ffn(&self, rec: &mut Recorder<'_>, [gate, up, down]: [&WeightBuf; 3], out: &Buffer, batch: u32, multi: bool) {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
-        let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
-        self.record_proj(rec, &l.gate, fin, foff, &self.gate, batch, multi);
-        self.record_proj(rec, &l.up, fin, foff, &self.up, batch, multi);
+        let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, gate.hadamard || up.hadamard, None);
+        self.record_proj(rec, gate, fin, foff, &self.gate, batch, multi);
+        self.record_proj(rec, up, fin, foff, &self.up, batch, multi);
         rec.barrier();
         if c.act_gelu {
-            rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m, c.gelu_erf);
         } else {
-            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * c.n_ff as u32);
+            rec.swiglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * gate.m);
         }
         rec.barrier();
-        let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
-        self.record_proj(rec, &l.down, din, doff, &self.o, batch, multi);
+        let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, down.k, batch, down.hadamard, None);
+        self.record_proj(rec, down, din, doff, out, batch, multi);
         rec.barrier();
+    }
+
+    /// `record_dense_ffn` for one row with the CPU doing its share: submits the recording up to and including the GPU's
+    /// share and goes on with the sum. The CPU computes when the next part is about to be submitted (`cpu_ffn_finish`),
+    /// so that part is recorded while the GPU is busy.
+    fn cpu_dense_ffn(&self, rec: &mut Recorder<'_>, li: usize, l: &VkLayer) -> Result<(), EngineError> {
+        let nb = (self.cfg.n_embd * 4) as u64;
+        let seq = {
+            let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
+            let io = io.as_mut().expect("CPU FFN buffers");
+            io.seq = io.seq.wrapping_add(1).max(1);
+            rec.copy_and_signal(&self.xn, &io.xn.buf, nb, nb, io.seq);
+            io.seq
+        };
+        self.record_ffn(rec, [&l.gate, &l.up, &l.down], &self.o, 1, false);
+        if let (Some([g, u, d]), Some(o)) = (l.cpu_ffn.as_ref().and_then(|f| f.pcie.as_ref()), &self.o_host) {
+            self.record_ffn(rec, [g, u, d], o, 1, false);
+            rec.add(&self.o, 0, o, 0, self.cfg.n_embd as u32);
+            rec.barrier();
+        }
+        self.cpu_ffn_finish(rec);
+        rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
+        let io = io.as_mut().expect("CPU FFN buffers");
+        io.due = Some((li, seq));
+        rec.add(&self.o, 0, &io.o.buf, 0, self.cfg.n_embd as u32);
+        rec.barrier();
+        Ok(())
+    }
+
+    /// Computes the CPU's share that the recording since the last `split` waits for, if any. Before every submission.
+    fn cpu_ffn_finish(&self, rec: &Recorder<'_>) {
+        let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(io) = io.as_mut() else { return };
+        let Some((li, seq)) = io.due.take() else { return };
+        let flag = self.cfg.n_embd * 4;
+        let mut spins = 0u32;
+        while io.xn.word(flag) != seq {
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            // The submission is over: the input is there, or the device is lost, which the next submission reports.
+            if spins.is_multiple_of(4096) && !rec.split_running().unwrap_or(false) {
+                break;
+            }
+        }
+        self.layers[li].cpu_ffn.as_ref().expect("CPU FFN layer").run(&self.cfg, io);
+    }
+
+    /// Two residual streams (`TwoStreams`): `flags` for `batch` rows, with the router of the next block.
+    fn record_streams(&self, rec: &mut Recorder<'_>, router: Option<&(Buffer, Buffer)>, flags: u32, batch: u32) {
+        let Some(m) = &self.cfg.mhc else { return };
+        let it = if m.fixed_identity { 0 } else { m.iterations };
+        let router = router.map(|(w, b)| (w, b));
+        let ne = self.cfg.n_embd as u32;
+        rec.two_streams(
+            &self.streams,
+            &self.x,
+            &self.o,
+            &self.stream_coef,
+            router,
+            ne,
+            flags,
+            it,
+            m.pre_scale,
+            batch,
+        );
+        rec.barrier();
+    }
+
+    /// The residual add after the attention: `x` becomes the FFN's input before its norm.
+    fn record_streams_mid(&self, rec: &mut Recorder<'_>, l: &VkLayer, batch: u32) {
+        self.record_streams(rec, l.routers.as_ref().map(|r| &r[1]), STREAMS_MERGE | STREAMS_ROUTE, batch);
+    }
+
+    /// The residual add that ends layer `li` where it or the next layer has two streams (never the model's last layer):
+    /// `x` becomes the next layer's input before its norm.
+    fn record_streams_end(&self, rec: &mut Recorder<'_>, li: usize, batch: u32) {
+        let next = self.layers[li + 1].routers.as_ref().map(|r| &r[0]);
+        let starts = self.cfg.two_streams(li + 1).is_some_and(|(_, first)| first);
+        if self.layers[li].routers.is_none() {
+            rec.add(&self.x, 0, &self.o, 0, batch * self.cfg.n_embd as u32);
+            rec.barrier();
+        } else if next.is_some() && !starts {
+            return self.record_streams(rec, next, STREAMS_MERGE | STREAMS_ROUTE, batch);
+        } else {
+            self.record_streams(rec, None, STREAMS_MERGE | STREAMS_MEAN, batch);
+        }
+        if starts {
+            self.record_streams(rec, next, STREAMS_START | STREAMS_ROUTE, batch);
+        }
+    }
+
+    /// Whether `record_streams_end` replaces the residual add that ends layer `li`.
+    fn streams_end(&self, li: usize) -> bool {
+        self.layers[li].routers.is_some() || self.layers.get(li + 1).is_some_and(|l| l.routers.is_some())
     }
 
     /// Everything after a layer's mixer output (`self.o`) for `rows` rows of the residual stream: the
@@ -3456,7 +4009,7 @@ impl VkExec {
         multi: bool,
         deepstack_off: Option<u64>,
         last: LastLayer<'_>,
-    ) {
+    ) -> Result<(), EngineError> {
         let c = &self.cfg;
         let l = &self.layers[li];
         let ne = c.n_embd as u32;
@@ -3467,8 +4020,13 @@ impl VkExec {
             }
             rec.barrier();
         }
-        for b in 0..rows {
-            add_pre_norm(rec, c, &self.x, row(b), &self.o, row(b), &l.ffn_norm, &self.xn, row(b), ne, 1);
+        if l.routers.is_some() {
+            self.record_streams_mid(rec, l, rows as u32);
+            pre_norm(rec, c, &self.x, 0, &l.ffn_norm, &self.xn, 0, ne, rows as u32);
+        } else {
+            for b in 0..rows {
+                add_pre_norm(rec, c, &self.x, row(b), &self.o, row(b), &l.ffn_norm, &self.xn, row(b), ne, 1);
+            }
         }
         rec.barrier();
         if let Some(moe) = &l.moe {
@@ -3477,6 +4035,8 @@ impl VkExec {
                 let nb = (tr.n_used * 4) as u64;
                 rec.copy_buf_region(&self.top_ids, 0, &tr.buf, li as u64 * nb, nb);
             }
+        } else if l.cpu_ffn.is_some() && rows == 1 && !multi && rec.can_split() {
+            self.cpu_dense_ffn(rec, li, l)?;
         } else {
             self.record_dense_ffn(rec, l, rows as u32, multi);
         }
@@ -3491,7 +4051,10 @@ impl VkExec {
             rec.add(&self.o, 0, &self.ds_buf, off, ne);
             rec.barrier();
         }
-        if c.loop_norm_after(li) {
+        if self.streams_end(li) {
+            self.record_streams_end(rec, li, rows as u32);
+            pre_norm(rec, c, &self.x, 0, &self.layers[li + 1].attn_norm, &self.xn, 0, ne, rows as u32);
+        } else if c.loop_norm_after(li) {
             for b in 0..rows {
                 rec.add(&self.x, row(b), &self.o, row(b), ne);
             }
@@ -3534,6 +4097,7 @@ impl VkExec {
             }
         }
         rec.barrier();
+        Ok(())
     }
 
     /// Records the output projection (`rows` hidden rows -> logits, `qmm` when `use_qmm` else the
@@ -3653,10 +4217,18 @@ impl VkExec {
         // Submit the first layers while the CPU records the rest, so the GPU starts earlier: decode +5-9% on the 1.7B-4B
         // dense models (recording is 5-9% of a token, and the early submit also hides some submit latency). Layer 4 by
         // default, `OCAK_VK_SPLIT=<layer>` picks another, `OCAK_VK_SPLIT=0` switches it off.
-        let split_at = vk_split_layer(self.layers.len());
+        // The CPU's share of the FFNs (`cpu_dense_ffn`) cuts the recording at every layer already.
+        let split_at = vk_split_layer(self.layers.len()).filter(|_| self.o_host.is_none());
+        if let Some(io) = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            io.due = None;
+        }
+        let taps = self.tap_buf.as_ref().filter(|_| self.tap_steps && !self.tap_layers.is_empty());
         for (li, l) in self.layers.iter().enumerate() {
             if split_at == Some(li) && li > 0 {
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            if let (Some(tbuf), Some(ti)) = (taps, self.tap_layers.iter().position(|&x| x == li)) {
+                rec.copy(&self.x, 0, tbuf, (ti * self.prefill_max * c.n_embd) as u64, ne);
             }
             match &l.mixer {
                 VkMixer::FullAttn {
@@ -3758,14 +4330,14 @@ impl VkExec {
                         );
                     }
                     rec.barrier();
-                    let kv_off = self.kv_layer_off[*kv_layer_idx];
+                    let kv_buf = &self.kv[*kv_layer_idx];
                     rec.kv_write(
                         &self.k,
                         0,
                         &self.v,
                         0,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         0,
                         pos as u32,
@@ -3777,8 +4349,8 @@ impl VkExec {
                     rec.attention_swa(
                         &self.q,
                         0,
-                        &self.kv,
-                        kv_off,
+                        kv_buf,
+                        0,
                         self.pt_for(*sliding_window),
                         0,
                         &self.attn,
@@ -3873,7 +4445,7 @@ impl VkExec {
                 LastLayer::Add
             };
             let ds = (li < n_ds).then(|| (li * c.n_embd) as u64);
-            self.record_layer_tail(&mut rec, li, 1, false, ds, last);
+            self.record_layer_tail(&mut rec, li, 1, false, ds, last)?;
         }
 
         if out.logits {
@@ -3883,6 +4455,7 @@ impl VkExec {
                 rec.barrier();
             }
         }
+        self.cpu_ffn_finish(&rec);
         // Reads recorded into the same submit (no separate download round trips).
         let mut idx = [0u32; 1];
         {
@@ -3895,6 +4468,15 @@ impl VkExec {
                     reads.push((&self.argmax_buf, 0, bytemuck::cast_slice_mut(&mut idx)));
                 } else {
                     reads.push((&self.logits_buf, 0, bytemuck::cast_slice_mut(&mut self.logits)));
+                }
+            }
+            let row = c.n_embd * 4;
+            let first = self.tap_accum.len();
+            if let Some(tbuf) = taps {
+                self.tap_accum.resize(first + self.tap_layers.len() * c.n_embd, 0.0);
+                let out: &mut [u8] = bytemuck::cast_slice_mut(&mut self.tap_accum[first..]);
+                for (ti, r) in out.chunks_exact_mut(row).enumerate() {
+                    reads.push((tbuf, (ti * self.prefill_max * row) as u64, r));
                 }
             }
             let mut ids = vec![0u32; self.expert_trace.as_ref().map_or(0, |t| c.n_layer * t.n_used)];
@@ -3915,6 +4497,9 @@ impl VkExec {
                     self.print_expert_cache_stats();
                 }
             }
+        }
+        if self.tap_steps {
+            self.trim_taps();
         }
         if out.logits && gpu_argmax {
             return Ok(Some(idx[0]));
@@ -3957,7 +4542,53 @@ impl VkExec {
         }
     }
 
+    /// Grows non-SWA per-layer KV buffers on demand so `need_pages` physical pages fit.
+    /// Copies one layer at a time so transient peak memory overhead is a single layer (~few MiB).
+    fn ensure_kv_cap(&mut self, need_pages: usize) -> Result<(), EngineError> {
+        if need_pages <= self.kv_cap_pages {
+            return Ok(());
+        }
+        if need_pages > self.kv_max_pages {
+            return Err(EngineError::Context(format!(
+                "KV page {need_pages} exceeds pool limit {}",
+                self.kv_max_pages
+            )));
+        }
+        let mut new_cap = self.kv_cap_pages.max(64);
+        while new_cap < need_pages {
+            new_cap = (new_cap * 2).min(self.kv_max_pages);
+        }
+        for i in 0..self.kv.len() {
+            if self.kv_is_swa[i] {
+                continue;
+            }
+            let pw = self.kv_page_words[i];
+            let old_bytes = (self.kv_cap_pages * pw) as u64 * 4;
+            let new_bytes = ((new_cap * pw) as u64 * 4).max(16);
+            let new_buf = if self.kv_gtt {
+                self.ctx
+                    .create_gtt_buffer(new_bytes)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?
+            } else {
+                self.ctx
+                    .create_device_buffer(new_bytes)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?
+            };
+            if old_bytes > 0 {
+                let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+                rec.copy_buf_bytes(&self.kv[i], &new_buf, old_bytes);
+                rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            self.kv[i] = new_buf;
+        }
+        self.kv_cap_pages = new_cap;
+        Ok(())
+    }
+
     fn upload_global_pt(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
+        if let Some(&max_p) = page_table.iter().max() {
+            self.ensure_kv_cap(max_p as usize + 1)?;
+        }
         if self.pt_last.len() >= page_table.len() && self.pt_last[..page_table.len()] == *page_table {
             return Ok(());
         }
@@ -3979,7 +4610,7 @@ impl VkExec {
                     VkMixer::ShortConv { state, .. } => {
                         let b = self
                             .ctx
-                            .create_device_buffer(state.size())
+                            .create_device_buffer((max_verify() - 1) as u64 * state.size())
                             .map_err(|e| EngineError::Backend(e.to_string()))?;
                         snaps.push((b, None));
                     }
@@ -4038,7 +4669,7 @@ impl VkExec {
         rec.set_defer_barriers(true);
         // Every row is a single-token decode: split-K attention keeps long contexts fast.
         rec.set_attn_split(true);
-        self.record_batch_layers(&mut rec, toks, 0, false, 0..self.layers.len(), LastFfn::All);
+        self.record_batch_layers(&mut rec, toks, 0, false, 0..self.layers.len(), LastFfn::All)?;
         rec.rms_norm_batch(&self.x, 0, &self.out_norm, 0, &self.xn, 0, c.n_embd as u32, c.eps, batch);
         rec.barrier();
         self.record_lm_head(&mut rec, &self.xn, 0, lbuf, batch, true);
@@ -4059,8 +4690,6 @@ impl VkExec {
         let ne = c.n_embd as u32;
         let n_layer = self.layers.len();
         let mut l0 = 0usize;
-        // Small batches (decode-time verify / commit) stay in one submit: each extra submit costs a
-        // CPU-GPU round trip, and their GPU time is far from the TDR limit.
         // OCAK_VK_TRACE_LAYERS=1: one submit per layer, printing the residual stream's statistics of the last token.
         if std::env::var_os("OCAK_VK_TRACE_LAYERS").is_some() {
             let last = chunk.len() - 1;
@@ -4070,7 +4699,7 @@ impl VkExec {
                 rec.set_attn_vis_end(self.image_vis_end);
                 rec.set_defer_barriers(true);
                 rec.set_attn_split(false);
-                self.record_batch_layers(&mut rec, chunk, pos0, false, li..li + 1, LastFfn::All);
+                self.record_batch_layers(&mut rec, chunk, pos0, false, li..li + 1, LastFfn::All)?;
                 rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
                 let mut row = vec![0f32; c.n_embd];
                 self.ctx
@@ -4085,16 +4714,27 @@ impl VkExec {
             }
             l0 = n_layer;
         }
-        let split = chunk.len() >= 64;
-        while split && n_layer - l0 > LAYERS_PER_SUBMIT {
+        // Small batches (decode-time verify / commit) stay in one submit unless the context makes them slow: each extra
+        // submit costs a CPU-GPU round trip.
+        let split = chunk.len() > 1;
+        // A batch costs about 64 rows' worth of attention on top of its own rows.
+        let (rows, most) = match chunk.len() {
+            n @ 0..=63 => (n + 64, n_layer),
+            n => (n + 64, LAYERS_PER_SUBMIT),
+        };
+        let keys = pos0 + chunk.len();
+        while split && n_layer - l0 > self.pacer.layers_up_to(rows, keys, most) {
+            let n = self.pacer.layers_up_to(rows, keys, most);
             let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_attn_softcap(self.cfg.attn_softcap);
             rec.set_attn_vis_end(self.image_vis_end);
             rec.set_defer_barriers(true);
             rec.set_attn_split(false);
-            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + LAYERS_PER_SUBMIT, LastFfn::All);
+            self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + n, LastFfn::All)?;
+            let t0 = std::time::Instant::now();
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
-            l0 += LAYERS_PER_SUBMIT;
+            self.pacer.record(n, rows, keys, t0.elapsed());
+            l0 += n;
         }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
@@ -4112,11 +4752,11 @@ impl VkExec {
         // A one-token batched decode step submits the first layers early, like `forward_inner`.
         match vk_split_layer(n_layer).filter(|&sp| chunk.len() == 1 && c.spec().batched_decode && sp > l0 && sp < n_layer) {
             Some(sp) => {
-                self.record_batch_layers(&mut rec, chunk, pos0, false, l0..sp, last_ffn);
+                self.record_batch_layers(&mut rec, chunk, pos0, false, l0..sp, last_ffn)?;
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
-                self.record_batch_layers(&mut rec, chunk, pos0, false, sp..n_layer, last_ffn);
+                self.record_batch_layers(&mut rec, chunk, pos0, false, sp..n_layer, last_ffn)?;
             }
-            None => self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer, last_ffn),
+            None => self.record_batch_layers(&mut rec, chunk, pos0, false, l0..n_layer, last_ffn)?,
         }
 
         let last_off = ((chunk.len() - 1) * c.n_embd) as u64;
@@ -4189,14 +4829,16 @@ impl VkExec {
                 self.tap_accum[dst..dst + ne].copy_from_slice(&tmp[r * ne..(r + 1) * ne]);
             }
         }
-        if self.tap_max_rows > 0 {
-            let max_floats = self.tap_max_rows * stride_row;
-            if self.tap_accum.len() > max_floats {
-                let drop = self.tap_accum.len() - max_floats;
-                self.tap_accum.drain(0..drop);
-            }
-        }
+        self.trim_taps();
         Ok(())
+    }
+
+    /// Keeps the last `tap_max_rows` rows.
+    fn trim_taps(&mut self) {
+        let max = self.tap_max_rows * self.tap_layers.len() * self.cfg.n_embd;
+        if max > 0 && self.tap_accum.len() > max {
+            self.tap_accum.drain(..self.tap_accum.len() - max);
+        }
     }
 
     /// Record layers `layers` of a batched forward pass (token embedding included when the
@@ -4210,7 +4852,7 @@ impl VkExec {
         snap_after_t0: bool,
         layers: std::ops::Range<usize>,
         last_ffn: LastFfn,
-    ) {
+    ) -> Result<(), EngineError> {
         let c = &self.cfg;
         let batch = chunk.len() as u32;
         let ne = c.n_embd as u32;
@@ -4375,7 +5017,7 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
-                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        let kv_buf = &self.kv[*kv_layer_idx];
                         let pt = self.pt_for(*sliding_window);
                         if *writes_kv {
                             rec.set_attn_sinks(attn_sinks.as_ref());
@@ -4385,8 +5027,8 @@ impl VkExec {
                                     (b * kv_dim) as u64,
                                     &self.v,
                                     (b * kv_dim) as u64,
-                                    &self.kv,
-                                    kv_off,
+                                    kv_buf,
+                                    0,
                                     pt,
                                     r.pt_off,
                                     r.pos,
@@ -4401,8 +5043,8 @@ impl VkExec {
                             rec.attention_swa(
                                 &self.q,
                                 (b * qd as usize) as u64,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 pt,
                                 r.pt_off,
                                 &self.attn,
@@ -4449,15 +5091,15 @@ impl VkExec {
                             );
                         }
                         rec.barrier();
-                        let kv_off = self.kv_layer_off[*kv_layer_idx];
+                        let kv_buf = &self.kv[*kv_layer_idx];
                         if *writes_kv {
                             rec.kv_write_batch(
                                 &self.k,
                                 0,
                                 &self.v,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 pos0 as u32,
@@ -4471,8 +5113,8 @@ impl VkExec {
                             rec.attention_wide(
                                 &self.q,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 &self.attn,
@@ -4489,8 +5131,8 @@ impl VkExec {
                             rec.attention_prefill(
                                 &self.q,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 &self.attn,
@@ -4508,8 +5150,8 @@ impl VkExec {
                             rec.attention_batch(
                                 &self.q,
                                 0,
-                                &self.kv,
-                                kv_off,
+                                kv_buf,
+                                0,
                                 self.pt_for(*sliding_window),
                                 0,
                                 &self.attn,
@@ -4529,8 +5171,8 @@ impl VkExec {
                                 rec.attention_swa(
                                     &self.q,
                                     (b * qd as usize) as u64,
-                                    &self.kv,
-                                    kv_off,
+                                    kv_buf,
+                                    0,
                                     self.pt_for(*sliding_window),
                                     0,
                                     &self.attn,
@@ -4574,19 +5216,9 @@ impl VkExec {
                     let (xin, xoff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, in_proj.hadamard, None);
                     rec.qmm(in_proj.ty, &in_proj.buf, 0, xin, xoff, &self.bcx, 0, in_proj.k, in_proj.m, batch);
                     rec.barrier();
-                    if snap_after_t0 && batch == 2 {
-                        let snaps = self.rec_snaps.as_ref().unwrap();
-                        rec.shortconv_step_batch(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, 1);
-                        rec.barrier();
-                        rec.copy_buf_bytes(state, &snaps[rec_snap_idx].0, state.size());
-                        rec.copy(&self.xn, 0, &self.o, 0, ne);
-                        rec.copy(&self.bcx, (3 * ne) as u64, &self.bcx, 0, 3 * ne);
-                        rec.barrier();
-                        rec.shortconv_step_batch(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, 1);
-                        rec.barrier();
-                        rec.copy(&self.xn, 0, &self.xn, ne as u64, ne);
-                        rec.barrier();
-                        rec.copy(&self.o, 0, &self.xn, 0, ne);
+                    if snap_after_t0 && (2..=max_verify() as u32).contains(&batch) {
+                        let snap = &self.rec_snaps.as_ref().unwrap()[rec_snap_idx].0;
+                        rec.shortconv_step_batch_snap(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, batch, snap);
                         rec.barrier();
                     } else {
                         rec.shortconv_step_batch(&self.bcx, conv_w, state, &self.xn, ne, *l_cache, batch);
@@ -4725,18 +5357,25 @@ impl VkExec {
                 rec.rms_norm_batch(&self.o, x_last, pan, 0, &self.o, x_last, ne, c.post_eps, rows);
                 rec.barrier();
             }
-            add_pre_norm(rec, c, &self.x, x_last, &self.o, x_last, &l.ffn_norm, &self.xn, 0, ne, rows);
+            if l.routers.is_some() {
+                self.record_streams_mid(rec, l, rows);
+                pre_norm(rec, c, &self.x, 0, &l.ffn_norm, &self.xn, 0, ne, rows);
+            } else {
+                add_pre_norm(rec, c, &self.x, x_last, &self.o, x_last, &l.ffn_norm, &self.xn, 0, ne, rows);
+            }
             rec.barrier();
             let batch = rows;
             if let Some(moe) = &l.moe {
                 self.record_moe_ffn(rec, l, moe, batch);
+            } else if l.cpu_ffn.is_some() && chunk.len() == 1 && rec.can_split() {
+                self.cpu_dense_ffn(rec, l_start + li, l)?;
             } else {
                 let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
                 rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
                 rec.qmm(l.up.ty, &l.up.buf, 0, fin, foff, &self.up, 0, l.up.k, l.up.m, batch);
                 rec.barrier();
                 if c.act_gelu {
-                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m);
+                    rec.geglu(&self.gate, 0, &self.up, 0, &self.act, 0, batch * l.gate.m, c.gelu_erf);
                     rec.barrier();
                     let (din, doff) = self.prepare_hadamard(rec, &self.act, 0, l.down.k, batch, l.down.hadamard, None);
                     rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
@@ -4753,6 +5392,7 @@ impl VkExec {
                     rec.qmm(l.down.ty, &l.down.buf, 0, din, doff, &self.o, 0, l.down.k, l.down.m, batch);
                 }
                 rec.barrier();
+                self.record_host_neurons(rec, l, batch, true);
             }
             if let Some(pfn) = &l.post_ffw_norm {
                 rec.rms_norm_batch(&self.o, 0, pfn, 0, &self.o, 0, ne, c.post_eps, batch);
@@ -4787,7 +5427,7 @@ impl VkExec {
                     );
                     rec.barrier();
                     let ple_off = ((l_start + li) * self.prefill_max * c.per_layer_dim) as u64;
-                    rec.geglu(&self.gate, 0, &self.ple_buf, ple_off, &self.act, 0, batch * d);
+                    rec.geglu(&self.gate, 0, &self.ple_buf, ple_off, &self.act, 0, batch * d, false);
                     rec.barrier();
                     rec.qmm(
                         ple.proj.ty,
@@ -4839,6 +5479,14 @@ impl VkExec {
                 }
                 continue;
             }
+            if self.streams_end(l_start + li) {
+                self.record_streams_end(rec, l_start + li, batch);
+                if let Some(next) = layer_list.get(li + 1) {
+                    pre_norm(rec, c, &self.x, 0, &next.attn_norm, &self.xn, 0, ne, batch);
+                    rec.barrier();
+                }
+                continue;
+            }
             if let Some(next) = layer_list.get(li + 1) {
                 add_pre_norm(rec, c, &self.x, 0, &self.o, 0, &next.attn_norm, &self.xn, 0, ne, batch);
             } else {
@@ -4846,5 +5494,23 @@ impl VkExec {
             }
             rec.barrier();
         }
+        self.cpu_ffn_finish(rec);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_prefill_batch_fits_vram_and_ring() {
+        let row = 300 << 10; // Qwen3-30B-A3B: about 300 KB per token
+        assert_eq!(moe_prefill_batch(4 << 30, row, None), 2048);
+        assert_eq!(moe_prefill_batch(800 << 20, row, None), 1024);
+        assert_eq!(moe_prefill_batch(100 << 20, row, None), PREFILL_BATCH_TIGHT);
+        // A batch must never exceed what the sliding-window ring absorbs, however much VRAM is free.
+        assert_eq!(moe_prefill_batch(u64::MAX, row, Some(512)), 512);
+        const { assert!(PREFILL_BATCH <= crate::swa_pool::SWA_CHUNK) };
     }
 }

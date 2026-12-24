@@ -3,7 +3,7 @@
 //! admitted into the active slot pool and decoded together via `NativeEngine::step_slots`
 //! (`forward_multi_slot`) in a single batched Vulkan submit per decode step.
 use crate::AppState;
-use ocak_engine::{ActiveSlot, GenRequest, GenResult, PendingSlot, TokenLogprob};
+use ocak_engine::{ActiveSlot, GenRequest, GenResult, Generated, NativeEngine, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,26 @@ fn prefill_chunk(native: usize) -> usize {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let cap = *CAP.get_or_init(|| std::env::var("OCAK_BATCH_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()));
     cap.map_or(native, |c: usize| c.clamp(1, native))
+}
+
+type JobParts = (
+    GenRequest,
+    Option<mpsc::Sender<String>>,
+    Option<mpsc::UnboundedSender<TokenLogprob>>,
+    oneshot::Sender<Result<GenResult, String>>,
+);
+
+/// The GPU went away: the caller drops the engine.
+struct DeviceLost;
+
+/// A request being decoded in a slot.
+struct LiveJob {
+    slot: ActiveSlot,
+    greq: GenRequest,
+    token_tx: Option<mpsc::Sender<String>>,
+    lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
+    lp_sent: usize,
+    done_tx: oneshot::Sender<Result<GenResult, String>>,
 }
 
 pub struct BatchCoordinator {
@@ -77,16 +97,98 @@ impl BatchCoordinator {
             .store(self.epoch.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
     }
 
-    /// True when requests overlapped recently, so a lone hybrid-model request should still go through
-    /// the slot path: the solo path (MTP, prompt lookup) runs a whole generation before any request
-    /// that arrives meanwhile can start. `OCAK_HYBRID_SOLO=1` turns this off (always solo when alone).
+    /// True when requests overlapped recently, so a lone request should still go through the slot path: only for
+    /// engines that keep earlier turns for slots (`NativeEngine::solo_after_overlap`), as others move to a slot when
+    /// needed. `OCAK_HYBRID_SOLO=1` turns this off (always solo when alone).
     fn recent_overlap(&self) -> bool {
-        static ALWAYS_SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ALWAYS_SOLO.get_or_init(|| matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("1" | "always"))) {
+        if Self::always_solo() {
             return false;
         }
         let at = self.last_overlap_ms.load(Ordering::Relaxed);
         at != 0 && (self.epoch.elapsed().as_millis() as u64 + 1).saturating_sub(at) < Self::OVERLAP_WINDOW_MS
+    }
+
+    fn always_solo() -> bool {
+        static ALWAYS_SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ALWAYS_SOLO.get_or_init(|| matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("1" | "always")))
+    }
+
+    /// Whether a request for `model_id` is queued; `text_only` skips image requests (a hybrid model runs them alone, so
+    /// they gain nothing from a slot).
+    fn waiting(&self, model_id: &str, text_only: bool) -> bool {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter()
+            .any(|j| j.model_id == model_id && !(text_only && !j.greq.images.is_empty()))
+    }
+
+    /// Runs a request on the single-request path, from its prompt or, with `slot`, from where that slot is. Returns it as
+    /// a slot again when another request arrived meanwhile (`hand_over`), or `None` when its answer was sent.
+    fn run_solo(
+        &self,
+        st: &AppState,
+        engine: &mut NativeEngine,
+        model: &str,
+        hand_over: bool,
+        (greq, mut token_tx, lp_tx, done_tx): JobParts,
+        slot: Option<ActiveSlot>,
+    ) -> Result<Option<LiveJob>, DeviceLost> {
+        let on_chunk = |_: u32, piece: &str| {
+            if piece.is_empty() {
+                return true;
+            }
+            if let Some(tx) = &mut token_tx {
+                match tx.try_send(piece.to_string()) {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(model, "SSE client channel full; cancelling slow stream");
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                }
+            } else {
+                !done_tx.is_closed()
+            }
+        };
+        let hybrid = engine.cfg.is_hybrid;
+        let yield_now = || hand_over && self.waiting(model, hybrid);
+        let res = match slot {
+            Some(slot) => engine.resume_solo(slot, &greq, on_chunk, &yield_now),
+            None => engine.generate_yielding(&greq, on_chunk, &yield_now),
+        };
+        let res = match res {
+            Ok(Generated::Slot(slot)) => {
+                return Ok(Some(LiveJob {
+                    slot: *slot,
+                    greq,
+                    token_tx,
+                    lp_tx,
+                    lp_sent: 0,
+                    done_tx,
+                }))
+            }
+            Ok(Generated::Done(gr)) => Ok(gr),
+            Err(e) => Err(e),
+        };
+        if let Ok(gr) = &res {
+            st.tokens_generated_total
+                .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
+            st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
+            st.prompt_tokens_total
+                .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
+        }
+        let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
+        if let (Some(tx), Ok(gr)) = (&lp_tx, &res) {
+            for l in &gr.logprobs {
+                let _ = tx.send(l.clone());
+            }
+        }
+        self.job_active.store(false, Ordering::Release);
+        let _ = done_tx.send(res.map_err(|e| e.to_string()));
+        if lost {
+            Err(DeviceLost)
+        } else {
+            Ok(None)
+        }
     }
 
     const MAX_QUEUE_DEPTH: usize = 128;
@@ -219,16 +321,9 @@ impl BatchCoordinator {
         /// A request whose prompt is still being evaluated chunk by chunk between other slots' decode steps.
         struct PendingJob {
             slot: PendingSlot,
+            greq: GenRequest,
             token_tx: Option<mpsc::Sender<String>>,
             lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
-            done_tx: oneshot::Sender<Result<GenResult, String>>,
-        }
-
-        struct LiveJob {
-            slot: ActiveSlot,
-            token_tx: Option<mpsc::Sender<String>>,
-            lp_tx: Option<mpsc::UnboundedSender<TokenLogprob>>,
-            lp_sent: usize,
             done_tx: oneshot::Sender<Result<GenResult, String>>,
         }
 
@@ -291,74 +386,58 @@ impl BatchCoordinator {
                 )));
                 continue;
             }
-            // Hybrid models keep MTP / prompt lookup / prefix snapshots on the single-request path
-            // and switch to slots only when another request for the model is already waiting.
+            // MTP, prompt lookup, DFlash and draft models work on the single-request path: a lone request runs there and
+            // moves to a slot as soon as another one arrives.
+            let hybrid = active.engine.cfg.is_hybrid;
+            let hand_over = active.engine.can_hand_over() && !Self::always_solo();
             let alone = active.engine.slots_only_when_concurrent()
-                && !self.recent_overlap()
-                && !self
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|j| j.model_id == target_model);
-            if !active.engine.supports_multi_slot() || alone || active.engine.needs_solo(&first_job.greq) {
-                let mut token_tx = first_job.token_tx;
-                let res = active.engine.generate(&first_job.greq, |_, piece| {
-                    if piece.is_empty() {
-                        return true;
-                    }
-                    if let Some(tx) = &mut token_tx {
-                        match tx.try_send(piece.to_string()) {
-                            Ok(()) => true,
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                tracing::warn!(model = %target_model, "SSE client channel full; cancelling slow stream");
-                                false
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => false,
-                        }
-                    } else {
-                        !first_job.done_tx.is_closed()
-                    }
-                });
-                if let Ok(gr) = &res {
-                    st.tokens_generated_total
-                        .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
-                    st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
-                    st.prompt_tokens_total
-                        .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
-                }
-                let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
-                if let (Some(tx), Ok(gr)) = (&first_job.lp_tx, &res) {
-                    for l in &gr.logprobs {
-                        let _ = tx.send(l.clone());
-                    }
-                }
-                self.job_active.store(false, Ordering::Release);
-                let _ = first_job.done_tx.send(res.map_err(|e| e.to_string()));
-                if lost {
-                    st.forget_native_after_device_loss(&mut guard, &target_model);
-                    continue;
-                }
-                st.cache_engine_status(&active.id, &active.engine);
-                st.governor.blocking_lock().touch(&target_model, Instant::now());
-                continue;
-            }
-
+                && ((hand_over && active.engine.solo_after_overlap()) || !self.recent_overlap())
+                && !self.waiting(&target_model, false);
             let mut live: Vec<LiveJob> = Vec::new();
-            match active.engine.open_slot(first_job.greq) {
-                Ok(slot) => live.push(LiveJob {
-                    slot,
-                    token_tx: first_job.token_tx,
-                    lp_tx: first_job.lp_tx,
-                    lp_sent: 0,
-                    done_tx: first_job.done_tx,
-                }),
-                Err(e) => {
-                    let _ = first_job.done_tx.send(Err(e.to_string()));
-                    if e.is_device_lost() {
-                        st.forget_native_after_device_loss(&mut guard, &target_model);
+            if !active.engine.supports_multi_slot() || alone || active.engine.needs_solo(&first_job.greq) {
+                let BatchJob {
+                    greq,
+                    token_tx,
+                    lp_tx,
+                    done_tx,
+                    ..
+                } = first_job;
+                match self.run_solo(
+                    &st,
+                    &mut active.engine,
+                    &target_model,
+                    hand_over,
+                    (greq, token_tx, lp_tx, done_tx),
+                    None,
+                ) {
+                    Ok(Some(job)) => live.push(job),
+                    Ok(None) => {
+                        st.cache_engine_status(&active.id, &active.engine);
+                        st.governor.blocking_lock().touch(&target_model, Instant::now());
+                        continue;
                     }
-                    continue;
+                    Err(DeviceLost) => {
+                        st.forget_native_after_device_loss(&mut guard, &target_model);
+                        continue;
+                    }
+                }
+            } else {
+                match active.engine.open_slot(first_job.greq.clone()) {
+                    Ok(slot) => live.push(LiveJob {
+                        slot,
+                        greq: first_job.greq,
+                        token_tx: first_job.token_tx,
+                        lp_tx: first_job.lp_tx,
+                        lp_sent: 0,
+                        done_tx: first_job.done_tx,
+                    }),
+                    Err(e) => {
+                        let _ = first_job.done_tx.send(Err(e.to_string()));
+                        if e.is_device_lost() {
+                            st.forget_native_after_device_loss(&mut guard, &target_model);
+                        }
+                        continue;
+                    }
                 }
             }
 
@@ -405,6 +484,7 @@ impl BatchCoordinator {
                             Ok(slot) => {
                                 pending.push(PendingJob {
                                     slot,
+                                    greq,
                                     token_tx,
                                     lp_tx,
                                     done_tx,
@@ -445,6 +525,7 @@ impl BatchCoordinator {
                     match active.engine.open_slot(greq.clone()) {
                         Ok(slot) => live.push(LiveJob {
                             slot,
+                            greq,
                             token_tx,
                             lp_tx,
                             lp_sent: 0,
@@ -484,6 +565,27 @@ impl BatchCoordinator {
                     }
                 }
 
+                // One slot left and nobody waiting: back to the single-request path if the model drafts only there.
+                if hand_over
+                    && pending.is_empty()
+                    && live.len() == 1
+                    && active.engine.can_resume_solo(&live[0].slot, &live[0].greq)
+                    && !self.waiting(&target_model, hybrid)
+                {
+                    if let Some(lj) = live.pop() {
+                        let parts = (lj.greq, lj.token_tx, lj.lp_tx, lj.done_tx);
+                        match self.run_solo(&st, &mut active.engine, &target_model, hand_over, parts, Some(lj.slot)) {
+                            Ok(Some(job)) => live.push(job),
+                            Ok(None) => {}
+                            Err(DeviceLost) => {
+                                st.forget_native_after_device_loss(&mut guard, &target_model);
+                                continue 'serve;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 // Evaluate one chunk of the oldest pending prompt; when it completes the slot joins the decode
                 // batch right away (the executor still holds that prompt's last logits).
                 if !pending.is_empty() {
@@ -499,6 +601,7 @@ impl BatchCoordinator {
                             Ok(true) => {
                                 let PendingJob {
                                     slot,
+                                    greq,
                                     token_tx,
                                     lp_tx,
                                     done_tx,
@@ -506,6 +609,7 @@ impl BatchCoordinator {
                                 match active.engine.finish_slot(slot) {
                                     Ok(slot) => live.push(LiveJob {
                                         slot,
+                                        greq,
                                         token_tx,
                                         lp_tx,
                                         lp_sent: 0,
@@ -562,10 +666,11 @@ impl BatchCoordinator {
                     oneshot::Sender<Result<GenResult, String>>,
                     Option<mpsc::UnboundedSender<TokenLogprob>>,
                     usize,
+                    GenRequest,
                 )> = Vec::with_capacity(live.len());
                 for lj in live.drain(..) {
                     slots_tmp.push(lj.slot);
-                    metas.push((lj.token_tx, lj.done_tx, lj.lp_tx, lj.lp_sent));
+                    metas.push((lj.token_tx, lj.done_tx, lj.lp_tx, lj.lp_sent, lj.greq));
                 }
 
                 let step_res = active.engine.step_slots(&mut slots_tmp, |idx, _tok, piece| {
@@ -588,7 +693,9 @@ impl BatchCoordinator {
 
                 match step_res {
                     Ok(done_flags) => {
-                        for ((slot, (token_tx, done_tx, lp_tx, mut lp_sent)), is_done) in slots_tmp.into_iter().zip(metas).zip(done_flags) {
+                        for ((slot, (token_tx, done_tx, lp_tx, mut lp_sent, greq)), is_done) in
+                            slots_tmp.into_iter().zip(metas).zip(done_flags)
+                        {
                             if let Some(tx) = &lp_tx {
                                 for l in &slot.logprobs()[lp_sent..] {
                                     let _ = tx.send(l.clone());
@@ -606,6 +713,7 @@ impl BatchCoordinator {
                             } else {
                                 live.push(LiveJob {
                                     slot,
+                                    greq,
                                     token_tx,
                                     lp_tx,
                                     lp_sent,
@@ -616,7 +724,7 @@ impl BatchCoordinator {
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        for (slot, (_tx, done_tx, _lp, _n)) in slots_tmp.into_iter().zip(metas) {
+                        for (slot, (_tx, done_tx, _lp, _n, _greq)) in slots_tmp.into_iter().zip(metas) {
                             let _ = active.engine.close_slot(slot);
                             let _ = done_tx.send(Err(msg.clone()));
                         }

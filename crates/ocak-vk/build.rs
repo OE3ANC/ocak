@@ -18,6 +18,7 @@ fn main() {
         "swiglu_oai",
         "add_bias_id",
         "geglu",
+        "geglu_erf",
         "scale",
         "ple_combine",
         "geglu_split",
@@ -55,6 +56,9 @@ fn main() {
         "deltanet_step",
         "deltanet_step_tok",
         "gdp_step",
+        "loop_norm",
+        "loop_entry",
+        "loop_exit",
         "relu2_clamp",
         "hc3_read",
         "hc3_write",
@@ -62,6 +66,10 @@ fn main() {
         "gated_rms_norm_sig",
         "hc_lo",
         "hc_gate_mix",
+        "two_streams",
+        "helmert_streams",
+        "gated_norm",
+        "glu_limited",
         "hc_gate_mix_quant",
         "hc_combine",
         "hc_combine4",
@@ -152,6 +160,9 @@ fn main() {
         ("attention_bidir_64", "shaders/attention_bidir.comp", &["-DHD=64"]),
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("attention_bidir_96", "shaders/attention_bidir.comp", &["-DHD=96"]),
+        // Builds for devices with 32 KB of shared memory (the regular ones need 34.3 / 32.5 KB).
+        ("attention_bidir_96_32k", "shaders/attention_bidir.comp", &["-DHD=96", "-DNO_QS"]),
+        ("inkling_attn_split_32k", "shaders/inkling_attn_split.comp", &["-DSM32K"]),
         ("attention_split_gqa4", "shaders/attention_split_gqa.comp", &["-DGMAX=4u"]),
         // head_dim <= 128: one data word per lane, half the query / accumulator registers (more waves per SIMD).
         (
@@ -171,6 +182,20 @@ fn main() {
             "attention_prefill_512",
             "shaders/attention_prefill.comp",
             &["-DHDMAX=512", "-DR=32u", "-DBK=8u"],
+        ),
+        // The two builds above need 53.9 / 50.5 KB of shared memory: fine on AMD (64 KB), over the 48 KB of NVIDIA.
+        // Smaller tiles for such devices (`Pipelines::create` picks by `maxComputeSharedMemorySize`): 43.6 KB,
+        // and 25.9 KB for the 32 KB devices (12k context, RX 6700 XT: 35.7 ms per call -> 48.7 / 58.2). None for
+        // head_dim 512: R = 24 or 16 runs into the GPU watchdog, `attention_batch` takes 160 ms against 116.
+        (
+            "attention_prefill_256_48k",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DBK=8u"],
+        ),
+        (
+            "attention_prefill_256_32k",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DR=32u", "-DBK=8u"],
         ),
         (
             // Gemma 4 global layers: query rows in registers with 16 lanes per row pair (the per-lane registers of
@@ -204,15 +229,89 @@ fn main() {
             // spills; HD128's QREG build gains nothing from R = 128 (kept at 64 x 16).
             &["-DHDMAX=256", "-DFDOT2", "-DQREG", "-DR=128u", "-DBK=4u"],
         ),
+        // The register builds without VK_VALVE_shader_mixed_float_dot_product. ms per call at 12k tokens on an RX 6700 XT
+        // (the shared-memory builds with 48 KB / 32 KB, and the _f2 builds): head_dim 128 19.1 (21.1, 13.7), 256 22.6
+        // (48.8 / 58.2, 16.0), 512 25.7 (161, 20.2). Query registers or tiles as fp32 instead of packed fp16: 5-90% slower.
+        (
+            "attention_prefill_128q",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u"],
+        ),
+        (
+            "attention_prefill_256q",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DQREG", "-DR=128u", "-DBK=4u"],
+        ),
+        (
+            "attention_prefill_512q",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=4u"],
+        ),
+        // For GPUs with fewer registers per lane: NVIDIA has 64K per SM, which must hold a whole workgroup, Intel 32-64
+        // per lane at SIMD32. 256 threads instead of 512, and more lanes per row pair: 128 VGPRs instead of 256.
+        // RX 6700 XT: 27.1 / 33.0 ms (32 lanes for head_dim 256: 30.4 ms, 64 VGPRs). The same for head_dim 128 (26.1 ms
+        // with 16 lanes) loses to the shared-memory build.
+        (
+            "attention_prefill_256ql",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DQREG", "-DLR=16u", "-DR=32u", "-DBK=8u"],
+        ),
+        (
+            "attention_prefill_512ql",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DQREG", "-DLR=32u", "-DR=16u", "-DBK=4u"],
+        ),
+        // AMD without the mixed-float dot: packed fp16 multiply-adds (see `pack16_spv!` in pipelines.rs).
+        (
+            "attention_prefill_128_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DPACK16"],
+        ),
+        (
+            "attention_prefill_128q_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=128", "-DQREG", "-DLR=4u", "-DR=256u", "-DBK=8u", "-DPACK16"],
+        ),
+        (
+            "attention_prefill_256q_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=256", "-DQREG", "-DR=128u", "-DBK=4u", "-DPACK16"],
+        ),
+        (
+            "attention_prefill_512q_p16",
+            "shaders/attention_prefill.comp",
+            &["-DHDMAX=512", "-DQREG", "-DLR=16u", "-DR=64u", "-DBK=4u", "-DPACK16"],
+        ),
         ("quant_q8", "shaders/quant_q8.comp", &[]),
         ("quant_swiglu_q8", "shaders/quant_swiglu_q8.comp", &[]),
         ("mla_attn_prefill_f2", "shaders/mla_attn_prefill_f2.comp", &["-DFDOT2"]),
-        ("mla_mha_prefill", "shaders/mla_mha_prefill.comp", &[]),
+        // Without the mixed-float dot, and with fewer registers (_l), as attention_prefill above. ms per call (4k + 512
+        // tokens, RX 6700 XT) of _f2 / plain / _l: 6.2 / 7.9 / 8.3 for 128-wide values, 5.9 / 7.7 / 8.2 for 256 (the absorbed
+        // kernel took GLM-4.7-Flash into the GPU watchdog at 12k tokens). One row per lane: pairs (RPL = 2) take 7.2 / 9.6.
+        // Sensitive to spills: 256 with BK = 16 at LR = 4, R = 64 takes 10.0.
+        ("mla_mha_prefill_f2", "shaders/mla_mha_prefill.comp", &["-DFDOT2"]),
+        ("mla_mha_prefill", "shaders/mla_mha_prefill.comp", &["-DLR=8u", "-DBK=16u"]),
+        (
+            "mla_mha_prefill_l",
+            "shaders/mla_mha_prefill.comp",
+            &["-DLR=8u", "-DBK=8u", "-DR=32u"],
+        ),
+        (
+            "mla_mha_prefill_256_f2",
+            "shaders/mla_mha_prefill.comp",
+            &["-DFDOT2", "-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u", "-DLR=4u", "-DR=128u"],
+        ),
         (
             "mla_mha_prefill_256",
             "shaders/mla_mha_prefill.comp",
-            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DBK=8u"],
+            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DLR=4u", "-DBK=8u", "-DR=128u"],
         ),
+        (
+            "mla_mha_prefill_256_l",
+            "shaders/mla_mha_prefill.comp",
+            &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DLR=8u", "-DBK=8u", "-DR=32u"],
+        ),
+        ("attn_sparse_f2", "shaders/attn_sparse.comp", &["-DFDOT2"]),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),
         ("quant_q8_256", "shaders/quant_q8.comp", &["-DGROUP256"]),
         ("idx_score", "shaders/idx_topk.comp", &["-DSCORE"]),
@@ -354,7 +453,11 @@ fn main() {
         ("deltanet_step_128", "shaders/deltanet_step.comp", &["-DHD128"]),
         ("deltanet_chunk_128", "shaders/deltanet_chunk.comp", &["-DHD128"]),
         ("deltanet_step_tok16", "shaders/deltanet_step_tok.comp", &["-DCL=16u"]),
+        ("shortconv_step_snap", "shaders/shortconv_step.comp", &["-DSNAP"]),
         ("ssm_conv_silu_d3", "shaders/ssm_conv_silu.comp", &["-DDCONV3"]),
+        ("ssm_conv_silu_sec", "shaders/ssm_conv_silu.comp", &["-DSECTION"]),
+        ("gdp_step_kh", "shaders/gdp_step.comp", &["-DKEY_HEADS"]),
+        ("gdp_step_vd", "shaders/gdp_step.comp", &["-DVECTOR_DECAY"]),
     ];
     for (name, src, defs) in variants {
         println!("cargo:rerun-if-changed={src}");
@@ -373,9 +476,21 @@ fn main() {
         "attention_split_gqa8",
         "attention_split_gqa4_wide",
         "attn_sparse",
+        "attn_sparse_f2",
         "attention_prefill_128",
         "attention_prefill_256",
         "attention_prefill_512",
+        "attention_prefill_256_48k",
+        "attention_prefill_256_32k",
+        "attention_prefill_128q",
+        "attention_prefill_256q",
+        "attention_prefill_512q",
+        "attention_prefill_256ql",
+        "attention_prefill_512ql",
+        "attention_prefill_128_p16",
+        "attention_prefill_128q_p16",
+        "attention_prefill_256q_p16",
+        "attention_prefill_512q_p16",
         "attention_prefill_512q_f2",
         "attention_prefill_128_f2",
         "attention_prefill_256_f2",
@@ -463,6 +578,13 @@ fn main() {
             src.to_string(),
             vec![format!("-D{def}"), gdef.to_string()],
         ));
+        if kind < 2 && !matches!(name, "f16" | "f32" | "bf16") {
+            jobs.push((
+                format!("{prefix}_{name}_p16"),
+                src.to_string(),
+                vec![format!("-D{def}"), gdef.to_string(), "-DPACK16".to_string()],
+            ));
+        }
     }
 
     let compiler = if has_glslc {

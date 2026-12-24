@@ -150,7 +150,7 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// Whether `mla_mha_prefill` is available (it needs VK_VALVE_shader_mixed_float_dot_product).
+    /// Whether `mla_mha_prefill` is available (see `VkContext::has_mla_mha_prefill`).
     pub fn has_mla_mha_prefill(&self) -> bool {
         self.ctx.has_mla_mha_prefill()
     }
@@ -193,12 +193,12 @@ impl<'a> Recorder<'a> {
         last: bool,
         kq_scale: f32,
     ) {
-        let p = self
+        let (p, rows) = self
             .ctx
             .pipelines
             .mla_mha_prefill
             .as_ref()
-            .expect("mla_mha_prefill needs the mixed-float dot");
+            .expect("mla_mha_prefill is not available");
         let flags = u32::from(first) | (u32::from(last) << 1);
         let pc = [kv_layer_off, pos, batch, k_lo, k_n, flags, kq_scale.to_bits()];
         self.dispatch_raw(
@@ -206,7 +206,7 @@ impl<'a> Recorder<'a> {
             &[q_full.buf, kv_cache.buf, k_dec.buf, v_dec.buf, out.buf, ml.buf],
             bytemuck::cast_slice(&pc),
             nh,
-            batch.div_ceil(MLA_MHA_ROWS),
+            batch.div_ceil(*rows),
             1,
         );
     }
@@ -230,12 +230,12 @@ impl<'a> Recorder<'a> {
         last: bool,
         kq_scale: f32,
     ) {
-        let p = self
+        let (p, rows) = self
             .ctx
             .pipelines
             .mla_mha_prefill_256
             .as_ref()
-            .expect("mla_mha_prefill_256 needs the mixed-float dot");
+            .expect("mla_mha_prefill_256 is not available");
         let flags = u32::from(first) | (u32::from(last) << 1);
         let pc = [kv_layer_off, pos, batch, k_lo, k_n, flags, kq_scale.to_bits()];
         self.dispatch_raw(
@@ -243,7 +243,7 @@ impl<'a> Recorder<'a> {
             &[q_full.buf, kv_cache.buf, k_dec.buf, v_dec.buf, out.buf, ml.buf],
             bytemuck::cast_slice(&pc),
             nh,
-            batch.div_ceil(MLA_MHA_ROWS),
+            batch.div_ceil(*rows),
             1,
         );
     }
@@ -925,19 +925,41 @@ impl<'a> Recorder<'a> {
     /// Whether `attention_prefill` has a flash kernel for this shape above head_dim 256 (the 512-wide build).
     pub fn prefill_flash_wide(&self, n_heads: u32, n_kv_heads: u32, head_dim: u32) -> bool {
         let group = n_heads / n_kv_heads.max(1);
-        attn_prefill_512_enabled()
-            && head_dim > 256
+        head_dim > 256
             && head_dim <= 512
             && head_dim.is_multiple_of(2)
             && n_heads.is_multiple_of(n_kv_heads.max(1))
-            && (1..=32).contains(&group)
+            && group != 0
+            && self.prefill_build(head_dim, group).is_some()
+    }
+
+    /// The `attention_prefill` build for this head size and heads per KV head, with its query rows per workgroup: the
+    /// register-resident one made for exactly this head_dim, else a shared-memory one.
+    fn prefill_build(&self, head_dim: u32, group: u32) -> Option<(&'a PipelineBundle, u32)> {
+        let p = &self.ctx.pipelines;
+        if head_dim > 256 && !attn_prefill_512_enabled() {
+            return None;
+        }
+        let reg = p.attention_prefill_q.iter().find(|(hd, _, rows)| *hd == head_dim && group <= *rows);
+        if let Some((_, pipe, rows)) = reg {
+            return Some((pipe, *rows));
+        }
+        let (pipe, rows) = match head_dim {
+            0..=128 => (p.attention_prefill_128_f2.as_ref().unwrap_or(&p.attention_prefill_128), 64),
+            129..=256 => match &p.attention_prefill_256_f2 {
+                Some(f2) => (f2, 64),
+                None => (&p.attention_prefill_256, p.attention_prefill_256_rows),
+            },
+            257..=512 => (p.attention_prefill_512.as_ref()?, 32),
+            _ => return None,
+        };
+        (group <= rows).then_some((pipe, rows))
     }
 
     /// Flash-style causal prefill attention (attention_prefill.comp) for queries at pos..pos+batch:
     /// each workgroup stages K/V tiles once for group * (rows / group) query rows of one KV head.
-    /// Falls back to `attention_batch` when head_dim > 512 or the GQA group exceeds the row count (64; 256 / 128 for
-    /// the head_dim-128 / 256 register builds; 32 for head_dim 257..=511 and when the head_dim-512 register build is
-    /// missing).
+    /// Falls back to `attention_batch` when head_dim > 512, the GQA group exceeds the row count (`prefill_build`) or
+    /// no build fits the device's shared memory.
     pub fn attention_prefill(
         &mut self,
         q: &Buffer,
@@ -956,66 +978,9 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         let group = n_heads / n_kv_heads.max(1);
-        // Query rows per workgroup: 256 / 128 for the head_dim-128 / 256 register builds, 32 for the 512-wide
-        // shared-memory build, else 64.
-        let q256 = head_dim == 256 && self.ctx.pipelines.attention_prefill_256q_f2.is_some();
-        let q512 = head_dim == 512 && self.ctx.pipelines.attention_prefill_512q_f2.is_some();
-        let q128 = head_dim == 128 && self.ctx.pipelines.attention_prefill_128q_f2.is_some();
-        let rows = if q256 {
-            128
-        } else if q128 {
-            256
-        } else if head_dim > 256 && !q512 {
-            32
-        } else {
-            64
-        };
-        let pipe = match head_dim {
-            // The register-resident (`QREG`) builds are compiled for head_dim 128 / 256 exactly.
-            0..=128 => self
-                .ctx
-                .pipelines
-                .attention_prefill_128q_f2
-                .as_ref()
-                .filter(|_| head_dim == 128)
-                .or(self.ctx.pipelines.attention_prefill_128_f2.as_ref())
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_128),
-            129..=256 => self
-                .ctx
-                .pipelines
-                .attention_prefill_256q_f2
-                .as_ref()
-                .filter(|_| head_dim == 256)
-                .or(self.ctx.pipelines.attention_prefill_256_f2.as_ref())
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_256),
-            257..=512 if attn_prefill_512_enabled() => self
-                .ctx
-                .pipelines
-                .attention_prefill_512q_f2
-                .as_ref()
-                .filter(|_| q512)
-                .unwrap_or(&self.ctx.pipelines.attention_prefill_512),
-            _ => {
-                self.attention_batch(
-                    q,
-                    q_off,
-                    kv,
-                    layer_kv_off,
-                    page_table,
-                    pt_off,
-                    out,
-                    out_off,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    pos,
-                    sliding_window,
-                    batch,
-                );
-                return;
-            }
-        };
-        if group == 0 || group > rows || !n_heads.is_multiple_of(n_kv_heads) || !head_dim.is_multiple_of(2) {
+        let shape_ok = group != 0 && n_heads.is_multiple_of(n_kv_heads) && head_dim.is_multiple_of(2);
+        let build = if shape_ok { self.prefill_build(head_dim, group) } else { None };
+        let Some((pipe, rows)) = build else {
             self.attention_batch(
                 q,
                 q_off,
@@ -1033,7 +998,7 @@ impl<'a> Recorder<'a> {
                 batch,
             );
             return;
-        }
+        };
         let has_sinks = self.attn_sinks.is_some() as u32;
         let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [

@@ -13,13 +13,19 @@ use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
 const XING_PREFILL_BATCH: usize = 1024;
-/// Layers per queue submit in batched prefill (keeps each submit far below the amdgpu TDR).
+/// Most layers per queue submit in batched prefill; `SubmitPacer` lowers it as the context grows.
 #[cfg(feature = "vulkan")]
 const XING_LAYERS_PER_SUBMIT: usize = 8;
-/// Smallest prefill chunk that runs unabsorbed attention: decompressing a key costs about as much as 170 rows of
-/// absorbed attention over it.
+/// Smallest prefill chunk that runs unabsorbed attention: decompressing a key costs about as much as this many rows of
+/// absorbed attention over it (measured at 12K tokens of context on Xing and GLM-4.7-Flash, whose values are wider).
 #[cfg(feature = "vulkan")]
-const MLA_UNABS_MIN_ROWS: usize = 256;
+fn mla_unabs_min_rows(value_dim: usize) -> usize {
+    if value_dim == 256 {
+        32
+    } else {
+        80
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct XingConfig {
@@ -68,32 +74,38 @@ pub(crate) struct YarnConsts {
 
 impl XingConfig {
     pub(crate) fn yarn(&self) -> YarnConsts {
-        let n_rot = self.n_rot;
-        let yarn = self.rope_factor > 1.0;
-        // yarn_log_mul is already the true multiplier (see the config load).
-        let mscale = if yarn {
-            1.0 + 0.1 * self.yarn_log_mul * self.rope_factor.ln()
-        } else {
-            1.0
-        };
-        let kq_scale = mscale * mscale / (self.key_dim as f32).sqrt();
-        let corr_dim = |n_r: f32| -> f32 {
-            (n_rot as f32 * (self.rope_orig_ctx as f32 / (n_r * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * self.rope_base.ln())
-        };
-        let low = corr_dim(self.yarn_beta_fast).floor().max(0.0);
-        let high = corr_dim(self.yarn_beta_slow).ceil().min((n_rot - 1) as f32);
-        let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * self.rope_factor.ln()) } else { 1.0 };
-        let rope_mscale = if yarn {
-            (1.0 + 0.1 * self.rope_factor.ln()) * attn_factor
-        } else {
-            1.0
-        };
-        YarnConsts {
-            low,
-            high,
-            rope_mscale,
-            kq_scale,
-        }
+        yarn_consts(
+            (self.n_rot, self.key_dim),
+            self.rope_base,
+            (self.rope_factor, self.rope_orig_ctx as f32),
+            self.yarn_log_mul,
+            (self.yarn_beta_fast, self.yarn_beta_slow),
+        )
+    }
+}
+
+/// `scaling` is the factor (1: no YaRN) and the original context length, `betas` the fast and slow ones, `log_mul` the
+/// multiplier of the attention scale's `0.1 ln(factor)`.
+pub(crate) fn yarn_consts(
+    (n_rot, key_dim): (usize, usize),
+    base: f32,
+    (factor, orig_ctx): (f32, f32),
+    log_mul: f32,
+    betas: (f32, f32),
+) -> YarnConsts {
+    let yarn = factor > 1.0;
+    let mscale = if yarn { 1.0 + 0.1 * log_mul * factor.ln() } else { 1.0 };
+    let kq_scale = mscale * mscale / (key_dim as f32).sqrt();
+    let corr_dim = |n_r: f32| -> f32 { (n_rot as f32 * (orig_ctx / (n_r * 2.0 * std::f32::consts::PI)).ln()) / (2.0 * base.ln()) };
+    let low = corr_dim(betas.0).floor().max(0.0);
+    let high = corr_dim(betas.1).ceil().min((n_rot - 1) as f32);
+    let attn_factor = if yarn { 1.0 / (1.0 + 0.1 * factor.ln()) } else { 1.0 };
+    let rope_mscale = if yarn { (1.0 + 0.1 * factor.ln()) * attn_factor } else { 1.0 };
+    YarnConsts {
+        low,
+        high,
+        rope_mscale,
+        kq_scale,
     }
 }
 
@@ -177,7 +189,7 @@ fn f32v(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
 }
 
 #[cfg(feature = "vulkan")]
-struct VkMat {
+pub(crate) struct VkMat {
     buf: Buffer,
     ty: WType,
     k: u32,
@@ -185,6 +197,18 @@ struct VkMat {
     slice_bytes: u64,
     /// Lives in host-visible system memory (GTT) because VRAM ran out.
     in_gtt: bool,
+}
+
+#[cfg(feature = "vulkan")]
+impl VkMat {
+    pub(crate) fn into_weight(self) -> crate::nemochonk_vk::WeightBuf {
+        crate::nemochonk_vk::WeightBuf {
+            buf: self.buf,
+            ty: self.ty,
+            k: self.k,
+            m: self.m,
+        }
+    }
 }
 
 #[cfg(feature = "vulkan")]
@@ -240,7 +264,7 @@ fn mla_unabs_range(max_dim: usize) -> usize {
 /// Q8_0 rather than f16: half the VRAM (2.1 vs 4 MiB a layer), the int8 matmul is a little faster, and logits are
 /// as close to the fp32 CPU path (KL 0.004-0.008 vs 0.003-0.016 at 256-1024 tokens).
 #[cfg(feature = "vulkan")]
-fn upload_wk_t(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Option<VkMat> {
+pub(crate) fn upload_wk_t(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Option<VkMat> {
     let (cols, lat, nh) = (ti.ne[0] as usize, ti.ne[1] as usize, ti.ne[2].max(1) as usize);
     let raw = g.tensor_data(ti);
     let rb = ti.row_bytes();
@@ -489,6 +513,8 @@ pub struct XingExec {
     vk_output: Option<VkMat>,
     #[cfg(feature = "vulkan")]
     gpu_pipe: Option<XingGpuState>,
+    #[cfg(feature = "vulkan")]
+    pacer: crate::submit_pace::SubmitPacer,
     /// VRAM staging buffers (gate, up, down) for one layer's routed experts. When the model does
     /// not fit in VRAM some expert tensors live in GTT; batched prefill DMA-copies them here once
     /// per layer instead of having every matmul tile read host memory over PCIe.
@@ -1001,6 +1027,8 @@ impl XingExec {
         let need_host_kv = gpu_pipe.is_none();
         #[cfg(not(feature = "vulkan"))]
         let need_host_kv = true;
+        #[cfg(feature = "vulkan")]
+        let apu = vk.as_ref().is_some_and(|c| c.is_amd_apu());
         Ok(Self {
             kv_cache: if need_host_kv {
                 vec![0f32; cfg.n_layer * max_ctx * hd]
@@ -1034,6 +1062,8 @@ impl XingExec {
             vk_output,
             #[cfg(feature = "vulkan")]
             gpu_pipe,
+            #[cfg(feature = "vulkan")]
+            pacer: crate::submit_pace::SubmitPacer::for_device(XING_LAYERS_PER_SUBMIT, apu),
             #[cfg(feature = "vulkan")]
             moe_stage,
             #[cfg(feature = "vulkan")]
@@ -1343,7 +1373,8 @@ impl Executor for XingExec {
             }
             let mut off = 0usize;
             while off < tokens.len() {
-                let chunk = &tokens[off..(off + XING_PREFILL_BATCH).min(tokens.len())];
+                let rows = self.pacer.rows(XING_PREFILL_BATCH, pos0 + off);
+                let chunk = &tokens[off..(off + rows).min(tokens.len())];
                 let is_last = off + chunk.len() == tokens.len();
                 self.forward_batch_gpu_chunk(
                     chunk,
@@ -1454,9 +1485,19 @@ impl XingExec {
         let mut rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
         let mut cur_a = true;
+        let mut submitted = 0usize;
+        // What the batch costs in rows of unabsorbed attention (see `mla_unabs_min_rows`).
+        let cost_rows = if gp.mla_ml.is_some() && bs >= mla_unabs_min_rows(vdim) {
+            bs + 384
+        } else {
+            (bs * 16).max(256)
+        };
         for li in 0..c.n_layer {
-            if li > 0 && li % XING_LAYERS_PER_SUBMIT == 0 {
+            if li - submitted >= self.pacer.layers(cost_rows, pos0 + bs) {
+                let t0 = std::time::Instant::now();
                 rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+                self.pacer.record(li - submitted, cost_rows, pos0 + bs, t0.elapsed());
+                submitted = li;
                 rec = c_vk.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_defer_barriers(true);
             }
@@ -1562,10 +1603,9 @@ impl XingExec {
             rec.barrier();
             // Unabsorbed attention: each key range's latent rows are decompressed into per-head K nope (wk_b^T) and V
             // (wv_b) rows, and a plain multi-head kernel reads 192 + 128 dims per key and head instead of 576 + 512.
-            // Decompressing a key costs about as much as 170 rows of absorbed attention over it, so small chunks
-            // (the tail of a prompt, a short turn) stay absorbed.
+            // Small chunks stay absorbed (see `mla_unabs_min_rows`).
             let unabs = match (l.vk_wk_t.as_ref(), &gp.mla_lat, &gp.mla_ml) {
-                (Some(wt), Some(lat), Some(ml)) if bs >= MLA_UNABS_MIN_ROWS => Some((wt, lat, ml)),
+                (Some(wt), Some(lat), Some(ml)) if bs >= mla_unabs_min_rows(vdim) => Some((wt, lat, ml)),
                 _ => None,
             };
             if let Some((wt, lat, ml)) = unabs {
@@ -1824,7 +1864,12 @@ impl XingExec {
                     // GTT-resident experts: one DMA copy per tensor into VRAM staging (only worthwhile when
                     // enough tokens activate most experts; small verify/prefill batches read only active experts).
                     let staged: Option<[&Buffer; 3]> = match &self.moe_stage {
-                        Some(st) if grouped && vg.in_gtt && bs >= 16 => {
+                        Some(st)
+                            if grouped
+                                && vg.in_gtt
+                                && bs >= 16
+                                && crate::expert_cache::copy_experts_first(c_vk, batch, 96, &[vg.ty, vu.ty, vd.ty]) =>
+                        {
                             for (src, dst) in [(vg, &st[0]), (vu, &st[1]), (vd, &st[2])] {
                                 rec.copy_buf_bytes(&src.buf, dst, src.slice_bytes * c.n_expert as u64);
                             }
